@@ -13,7 +13,8 @@ import json
 import logging
 import re
 from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError, as_completed
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import TimeoutError as FuturesTimeoutError
 from dataclasses import replace
 from time import monotonic
 from typing import Any
@@ -125,7 +126,9 @@ class ContextActivationSwarm:
                     agent, role, _worker = futures[future]
                     try:
                         reports.append(future.result())
-                    except Exception as exc:  # pragma: no cover - defensive around executor failures
+                    except (
+                        Exception
+                    ) as exc:  # pragma: no cover - defensive around executor failures
                         reports.append(
                             AgentReport(
                                 agent=agent,

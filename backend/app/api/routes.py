@@ -2059,11 +2059,17 @@ def ask_stream(request: AskRequest, authorization: str | None = Header(default=N
         except AnswerCancelled:
             events.put(("cancelled", {}))
         except TimeoutError:
-            logger.warning("Streamed answer hit retrieval timeout for project %s", request.project_id)
-            events.put((
-                "error",
-                {"message": "The search took too long. Try asking about a specific repository."},
-            ))
+            logger.warning(
+                "Streamed answer hit retrieval timeout for project %s", request.project_id
+            )
+            events.put(
+                (
+                    "error",
+                    {
+                        "message": "The search took too long. Try asking about a specific repository."
+                    },
+                )
+            )
         except Exception as exc:  # noqa: BLE001 - the stream must end with an event
             logger.exception("Streamed answer failed")
             message = "MemoryWorks could not finish this answer."
