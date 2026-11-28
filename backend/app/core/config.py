@@ -124,7 +124,15 @@ class Settings(BaseSettings):
     org_memory_answer_llm_budget_seconds: float = 75.0
     org_memory_answer_max_llm_calls: int = 8
     # How long the chat's stream waits for an answer before saying it is busy.
-    org_memory_answer_stream_timeout_seconds: float = 150.0
+    # Keep this under Vercel's external rewrite timeout (60s Hobby, 120s Pro).
+    org_memory_answer_stream_timeout_seconds: float = 55.0
+    # How long each individual retrieval job (sensory_activation, graph_forager,
+    # current_truth_historian) can run before timing out. Jobs that exceed this
+    # return empty results, allowing the answer to proceed with partial evidence.
+    org_memory_retrieval_job_timeout_seconds: float = 20.0
+    # Overall wall-clock budget for the connected-source retrieval phase. If the
+    # search exceeds this, the answer proceeds with whatever evidence it has.
+    org_memory_retrieval_deadline_seconds: float = 45.0
     # An Agent-mode run may take one model call per step plus a few to recover.
     org_agent_max_llm_calls: int = 12
     org_agent_llm_budget_seconds: float = 300.0

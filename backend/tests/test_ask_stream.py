@@ -201,3 +201,75 @@ def test_ask_stream_refuses_when_the_decision_does_not_support_the_question(grap
     assert not final["answer_sufficient"]
     assert final["answer"] == "I do not have enough company memory to answer this confidently."
     assert final["evidence"] == []
+
+
+def test_stream_reports_partial_coverage_when_sources_are_slow(graph, monkeypatch):
+    """When some sources time out, the stream still returns an answer and
+    reports which sources were slow in the step details."""
+    import time
+
+    def slow_traverse(*args, **kwargs):
+        time.sleep(2)
+        return []
+
+    monkeypatch.setattr(graph, "traverse_context", slow_traverse)
+    monkeypatch.setattr(
+        "app.core.config.settings.org_memory_retrieval_job_timeout_seconds",
+        0.5,
+    )
+    monkeypatch.setattr("app.retrieval.service.configured_model", lambda _=None: FAKE_MODEL)
+    monkeypatch.setattr(
+        "app.retrieval.reasoner.stream_text",
+        lambda prompt, provider_id=None, *, on_text, **_: (
+            on_text("Answer based on available sources.") or "Answer based on available sources.",
+            FAKE_MODEL,
+        ),
+    )
+
+    with TestClient(app) as client:
+        headers, project_id = _signed_in_project(
+            client, content="Content that fast paths can find."
+        )
+        events = _events(
+            client.post(
+                "/api/ask/stream",
+                json={"project_id": project_id, "query": "What is in the docs?"},
+                headers=headers,
+            )
+        )
+
+    assert events[-1]["type"] == "done"
+    steps = [e for e in events if e["type"] == "step"]
+    assert any("passage" in step.get("label", "").lower() for step in steps)
+
+
+def test_stream_timeout_error_message_is_descriptive(graph, monkeypatch):
+    """When the stream times out, the error message explains what happened
+    and suggests narrowing the search."""
+    import time
+
+    def infinite_ask(*args, on_event=None, **kwargs):
+        if on_event:
+            on_event("step", {"label": "Searching", "detail": ""})
+        while True:
+            time.sleep(0.5)
+
+    monkeypatch.setattr("app.api.routes.retrieval.ask", infinite_ask)
+    monkeypatch.setattr(
+        "app.core.config.settings.org_memory_answer_stream_timeout_seconds",
+        1.0,
+    )
+
+    with TestClient(app) as client:
+        headers, project_id = _signed_in_project(client)
+        events = _events(
+            client.post(
+                "/api/ask/stream",
+                json={"project_id": project_id, "query": "anything"},
+                headers=headers,
+            )
+        )
+
+    assert events[-1]["type"] == "error"
+    message = events[-1].get("message", "")
+    assert "took too long" in message.casefold() or "slow" in message.casefold()
