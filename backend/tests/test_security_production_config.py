@@ -253,3 +253,6 @@ def test_caddyfile_bounds_request_bodies():
 
     assert "request_body" in api_block and "max_size" in api_block
     assert "request_body" in mcp_block and "max_size" in mcp_block
+    assert "not path /api/ask/stream /api/org/ask/stream" in api_block
+    api_only = (REPO_ROOT / "deploy" / "server" / "Caddyfile.api-only").read_text()
+    assert "not path /api/ask/stream /api/org/ask/stream" in api_only

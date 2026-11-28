@@ -123,8 +123,20 @@ class Settings(BaseSettings):
     # either runs out, and the answer falls back to what it already has.
     org_memory_answer_llm_budget_seconds: float = 75.0
     org_memory_answer_max_llm_calls: int = 8
-    # How long the chat's stream waits for an answer before saying it is busy.
-    org_memory_answer_stream_timeout_seconds: float = 150.0
+    # How long the chat's stream waits before it ends itself with an error.
+    # Vercel's external rewrite to api.memoryworks.app allows 120s on every plan
+    # (https://vercel.com/docs/limits, proxied request timeout) and that cap
+    # cannot be raised. The observed chat cutoff is that limit, about 125s on
+    # the client clock. Finish here, with room to deliver the error event,
+    # instead of letting the proxy close the socket with no message.
+    org_memory_answer_stream_timeout_seconds: float = 100.0
+    # How long each retrieval job (one repository, three specialists in
+    # parallel) may run. A slow job is dropped; the others are kept.
+    org_memory_retrieval_job_timeout_seconds: float = 15.0
+    # Wall-clock budget for searching connected sources. Left short of the
+    # stream limit so a model can still write an answer from what came back.
+    # 25s of search plus the 75s model budget stays inside the 100s stream.
+    org_memory_retrieval_deadline_seconds: float = 25.0
     # An Agent-mode run may take one model call per step plus a few to recover.
     org_agent_max_llm_calls: int = 12
     org_agent_llm_budget_seconds: float = 300.0

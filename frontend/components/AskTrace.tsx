@@ -40,6 +40,23 @@ export function emptyTrace(): Trace {
   return { steps: [], thinking: "", draft: "", started: Date.now() };
 }
 
+/* A proxy 502/504 is the connection being closed, not an application error
+   with a useful body. Say what happened and what to try. */
+export function askTransportMessage(status: number, detail = ""): string {
+  const trimmed = detail.trim();
+  if (trimmed && !/^Request failed \(\d+\)$/.test(trimmed)) return trimmed;
+  if (status === 502 || status === 504) {
+    return `The connection closed before MemoryWorks finished this answer (${status}). Ask again, or ask about one repository.`;
+  }
+  return trimmed || `Request failed (${status})`;
+}
+
+const SLOW_SOURCE_STEP = "Some connected sources were too slow";
+
+export function slowSourceStep(trace: Trace): TraceStep | undefined {
+  return trace.steps.find((step) => step.label === SLOW_SOURCE_STEP);
+}
+
 /* Fold one server event into the trace. Pure, so React state updates stay simple. */
 export function applyEvent(trace: Trace, event: StreamEvent): Trace {
   switch (event.type) {
@@ -89,9 +106,9 @@ export async function streamAnswer<T>(
       return await api<T>("/api/ask", { method: "POST", body: JSON.stringify(body), signal });
     }
     if (!response.ok || !response.body) {
-      const payload = await response.json().catch(() => ({}));
+      const payload = await response.json().catch(() => ({} as { detail?: string }));
       throw new ApiError(
-        payload.detail || `Request failed (${response.status})`,
+        askTransportMessage(response.status, payload.detail),
         response.status,
         "/api/ask/stream",
       );
@@ -106,8 +123,10 @@ export async function streamAnswer<T>(
         chunk = await reader.read();
       } catch {
         if (signal?.aborted) throw new AnswerStopped();
-        // The browser says only "network error" when a stream is cut mid-answer.
-        throw new Error("The connection dropped while MemoryWorks was answering. Ask again.");
+        // The browser says only "network error" when a proxy closes the stream.
+        throw new Error(
+          "The connection closed while MemoryWorks was still answering. Ask again, or ask about one repository.",
+        );
       }
       const { done, value } = chunk;
       if (done) break;
@@ -137,7 +156,9 @@ export async function streamAnswer<T>(
       }
     }
     if (signal?.aborted) throw new AnswerStopped();
-    throw new Error("The answer was cut off before it finished. Try asking again.");
+    throw new Error(
+      "The connection closed before MemoryWorks finished this answer. Ask again, or ask about one repository.",
+    );
   } finally {
     signal?.removeEventListener("abort", stop);
   }
@@ -159,6 +180,7 @@ export function AskTrace({ trace, running, stalled = false }: { trace: Trace; ru
   const current = trace.steps.at(-1)!;
   const seconds = ((trace.ms ?? Date.now() - trace.started) / 1000).toFixed(1);
   const thinking = trace.thinking.trim();
+  const gap = slowSourceStep(trace);
 
   return (
     <div className={`ws-steps ask ${open ? "open" : ""}`}>
@@ -196,6 +218,9 @@ export function AskTrace({ trace, running, stalled = false }: { trace: Trace; ru
             );
           })}
         </ol>
+      )}
+      {gap && !running && (
+        <p className="ws-source-gap">{gap.detail || gap.label}</p>
       )}
     </div>
   );

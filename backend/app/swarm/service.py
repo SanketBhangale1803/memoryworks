@@ -10,9 +10,11 @@ later without changing the compiler or answer pipeline.
 from __future__ import annotations
 
 import json
+import logging
 import re
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import TimeoutError as FuturesTimeoutError
 from dataclasses import replace
 from time import monotonic
 from typing import Any
@@ -27,7 +29,11 @@ from app.memory.company import CompanyMemoryService
 
 from .models import AgentReport, CompiledActivation
 
+logger = logging.getLogger(__name__)
+
 TOKEN_RE = re.compile(r"[A-Za-z][A-Za-z0-9_.@/-]{2,}")
+
+DEFAULT_JOB_TIMEOUT_SECONDS = 15.0
 STOP_WORDS = {
     "about",
     "after",
@@ -65,8 +71,13 @@ class ContextActivationSwarm:
         route: RouteResult,
         *,
         allowed_team_ids: list[str] | None,
+        job_timeout_seconds: float = DEFAULT_JOB_TIMEOUT_SECONDS,
     ) -> list[AgentReport]:
-        """Run isolated specialists concurrently; one failure cannot kill the swarm."""
+        """Run isolated specialists concurrently; one failure cannot kill the swarm.
+
+        Each job has an individual timeout. Jobs that exceed the timeout are
+        reported as timed out but do not block the others from completing.
+        """
 
         jobs: list[tuple[str, str, Callable[[], list[GraphEvidence]]]] = [
             (
@@ -100,6 +111,7 @@ class ContextActivationSwarm:
             ),
         ]
         reports: list[AgentReport] = []
+        deadline = monotonic() + job_timeout_seconds
         with ThreadPoolExecutor(
             max_workers=len(jobs), thread_name_prefix="context-activation"
         ) as executor:
@@ -107,20 +119,48 @@ class ContextActivationSwarm:
                 executor.submit(self._run_agent, project_id, allowed_team_ids, job): job
                 for job in jobs
             }
-            for future in as_completed(futures):
-                agent, role, _worker = futures[future]
-                try:
-                    reports.append(future.result())
-                except Exception as exc:  # pragma: no cover - defensive around executor failures
-                    reports.append(
-                        AgentReport(
-                            agent=agent,
-                            role=role,
-                            project_id=project_id,
-                            status="failed",
-                            error=self._safe_error(exc),
+            completed_futures = set()
+            try:
+                for future in as_completed(futures, timeout=job_timeout_seconds):
+                    completed_futures.add(future)
+                    agent, role, _worker = futures[future]
+                    try:
+                        reports.append(future.result())
+                    except (
+                        Exception
+                    ) as exc:  # pragma: no cover - defensive around executor failures
+                        reports.append(
+                            AgentReport(
+                                agent=agent,
+                                role=role,
+                                project_id=project_id,
+                                status="failed",
+                                error=self._safe_error(exc),
+                            )
                         )
+            except FuturesTimeoutError:
+                pass
+            for future, job in futures.items():
+                if future in completed_futures:
+                    continue
+                agent, role, _worker = job
+                elapsed = monotonic() - (deadline - job_timeout_seconds)
+                logger.warning(
+                    "Retrieval job %s timed out after %.1fs for project %s",
+                    agent,
+                    elapsed,
+                    project_id,
+                )
+                reports.append(
+                    AgentReport(
+                        agent=agent,
+                        role=role,
+                        project_id=project_id,
+                        status="timeout",
+                        latency_ms=round(elapsed * 1000),
+                        error=f"Retrieval timed out after {job_timeout_seconds:.0f}s",
                     )
+                )
         return sorted(reports, key=lambda report: report.agent)
 
     def specialist_report(

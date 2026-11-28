@@ -8,7 +8,13 @@ app.{$PUBLIC_DOMAIN} {
 }
 
 api.{$PUBLIC_DOMAIN} {
-	encode zstd gzip
+	# Do not compress the answer streams. gzip holds the small keepalive lines,
+	# so Vercel (120s with no origin bytes on an external rewrite) closes the
+	# chat even though the API is still writing pings.
+	@compressible {
+		not path /api/ask/stream /api/org/ask/stream
+	}
+	encode @compressible zstd gzip
 	# Bound before buffering: proxy-level cap for JSON bodies and chunked
 	# uploads, complementing the application guard.
 	request_body {

@@ -214,3 +214,108 @@ def test_specialists_cannot_compile_evidence_outside_team_scope(graph):
     assert result["evidence"] == []
     assert "winter-orchid" not in stored["compiled_context"]["content"]
     assert stored["selected_evidence_ids"] == []
+
+
+def test_swarm_returns_partial_results_when_one_job_times_out(graph, monkeypatch):
+    """When one retrieval job exceeds its timeout, the swarm still returns
+    results from the jobs that completed in time."""
+    import time
+
+    hcag = HCAGAdapter(graph)
+    ingestion = IngestionService(graph, hcag, AuditService())
+    project_id = ingestion.create_project("Timeout resilience")
+    ingestion.ingest_item(
+        project_id,
+        "repo_file",
+        "README.md",
+        "Timeout resilience service handles graceful degradation.",
+        source_id="doc:readme",
+    )
+
+    original_traverse = graph.traverse_context
+
+    def slow_traverse(*args, **kwargs):
+        time.sleep(2)
+        return original_traverse(*args, **kwargs)
+
+    monkeypatch.setattr(graph, "traverse_context", slow_traverse)
+    swarm = ContextActivationSwarm(hcag)
+    route = hcag.route_query(project_id, "What does this service do?")
+
+    reports = swarm.collect_project(
+        project_id,
+        "What does this service do?",
+        route,
+        allowed_team_ids=None,
+        job_timeout_seconds=0.5,
+    )
+
+    statuses = {r.agent: r.status for r in reports}
+    assert statuses["graph_forager"] == "timeout"
+    assert statuses["sensory_activation"] == "complete"
+    assert statuses["current_truth_historian"] == "complete"
+
+    completed = [r for r in reports if r.status == "complete"]
+    assert len(completed) >= 2
+    all_candidates = [c for r in completed for c in r.candidates]
+    assert any("README.md" in c.source_title for c in all_candidates)
+
+
+def test_swarm_timeout_job_includes_elapsed_time_and_error(graph, monkeypatch):
+    """Timed-out jobs report how long they ran and a descriptive error."""
+    import time
+
+    hcag = HCAGAdapter(graph)
+    swarm = ContextActivationSwarm(hcag)
+    ingestion = IngestionService(graph, hcag, AuditService())
+    project_id = ingestion.create_project("Timeout detail")
+
+    def slow_retrieve(*args, **kwargs):
+        time.sleep(2)
+        return []
+
+    monkeypatch.setattr(hcag, "retrieve_context", slow_retrieve)
+    route = hcag.route_query(project_id, "test query")
+
+    reports = swarm.collect_project(
+        project_id,
+        "test query",
+        route,
+        allowed_team_ids=None,
+        job_timeout_seconds=0.3,
+    )
+
+    timed_out = [r for r in reports if r.status == "timeout"]
+    assert len(timed_out) >= 1
+
+    timed_out_report = timed_out[0]
+    assert timed_out_report.error
+    assert "timed out" in timed_out_report.error.casefold()
+    assert timed_out_report.latency_ms >= 300
+
+
+def test_all_jobs_complete_within_timeout_returns_all_results(graph):
+    """When all jobs complete in time, all results are returned with status complete."""
+    hcag = HCAGAdapter(graph)
+    ingestion = IngestionService(graph, hcag, AuditService())
+    project_id = ingestion.create_project("Fast swarm")
+    ingestion.ingest_item(
+        project_id,
+        "repo_file",
+        "fast.py",
+        "Fast operations complete quickly.",
+        source_id="doc:fast",
+    )
+    swarm = ContextActivationSwarm(hcag)
+    route = hcag.route_query(project_id, "What is fast?")
+
+    reports = swarm.collect_project(
+        project_id,
+        "What is fast?",
+        route,
+        allowed_team_ids=None,
+        job_timeout_seconds=30.0,
+    )
+
+    statuses = {r.agent: r.status for r in reports}
+    assert all(s == "complete" for s in statuses.values())

@@ -286,7 +286,7 @@ class RetrievalService:
                 "Searching connected sources",
                 "Every connected repository" if scope == "workspace" else "",
             )
-            evidence, searched_projects = self._workspace_evidence(
+            evidence, searched_projects, timed_out = self._workspace_evidence(
                 project_id,
                 query,
                 route,
@@ -299,10 +299,20 @@ class RetrievalService:
                 principal_id=str((principal or {}).get("id") or "anonymous"),
                 allowed_team_ids=allowed_team_ids,
                 token_budget=token_budget,
+                on_event=on_event,
             )
             evidence = self._security_trim_evidence(
                 evidence, scope_service, project_id, allowed_team_ids
             )
+            if timed_out:
+                skipped = ", ".join(timed_out[:5])
+                extra = len(timed_out) - 5
+                if extra > 0:
+                    skipped += f" and {extra} more"
+                step(
+                    "Some connected sources were too slow",
+                    f"Skipped {skipped}. Answering from the sources that responded.",
+                )
             step(
                 f"Read {_plural(len(evidence), 'relevant passage')}",
                 _source_summary(evidence),
@@ -341,7 +351,7 @@ class RetrievalService:
                 step("Nothing conclusive here — widening to every connected repository")
                 previous_compiled_context = route.plan.get("_compiled_context")
                 previous_active_run = route.plan.get("_active_activation_run_id")
-                expanded_evidence, expanded_projects = self._workspace_evidence(
+                expanded_evidence, expanded_projects, expanded_timed_out = self._workspace_evidence(
                     project_id,
                     query,
                     route,
@@ -350,7 +360,10 @@ class RetrievalService:
                     principal_id=str((principal or {}).get("id") or "anonymous"),
                     allowed_team_ids=allowed_team_ids,
                     token_budget=token_budget,
+                    on_event=on_event,
                 )
+                if expanded_timed_out:
+                    timed_out.extend(expanded_timed_out)
                 expanded_evidence = self._security_trim_evidence(
                     expanded_evidence, scope_service, project_id, allowed_team_ids
                 )
@@ -1440,8 +1453,19 @@ class RetrievalService:
         principal_id: str = "anonymous",
         allowed_team_ids: list[str] | None = None,
         token_budget: int = 6000,
-    ) -> tuple[list[GraphEvidence], list[dict[str, str]]]:
-        """Search repository-local facts locally and operational questions workspace-wide."""
+        on_event: Callable[[str, dict[str, Any]], None] | None = None,
+    ) -> tuple[list[GraphEvidence], list[dict[str, str]], list[str]]:
+        """Search repository-local facts locally and operational questions workspace-wide.
+
+        Returns (evidence, searched_projects, timed_out_sources). The third
+        element lists source names that could not be searched in time, so the
+        answer can explain partial coverage.
+        """
+        from time import monotonic
+
+        retrieval_deadline = monotonic() + settings.org_memory_retrieval_deadline_seconds
+        job_timeout = settings.org_memory_retrieval_job_timeout_seconds
+
         all_project_ids = list(dict.fromkeys([project_id, *(workspace_project_ids or [])]))
         intent = query_intent(query)
         answer_shape = answer_intent(query)
@@ -1465,7 +1489,14 @@ class RetrievalService:
             project_ids = [project_id]
         reports = []
         searched: list[dict[str, str]] = []
+        timed_out_sources: list[str] = []
         for candidate_id in project_ids:
+            remaining_time = retrieval_deadline - monotonic()
+            if remaining_time <= 0:
+                project = project_records.get(candidate_id)
+                if project:
+                    timed_out_sources.append(str(project.get("name") or candidate_id))
+                continue
             project = project_records.get(candidate_id)
             if not project:
                 continue
@@ -1476,12 +1507,19 @@ class RetrievalService:
                     "repository": project["repository"],
                 }
             )
+            effective_job_timeout = min(job_timeout, remaining_time)
             candidate_reports = self.swarm.collect_project(
                 candidate_id,
                 query,
                 route,
                 allowed_team_ids=allowed_team_ids,
+                job_timeout_seconds=effective_job_timeout,
             )
+            timed_out_jobs = [r for r in candidate_reports if r.status == "timeout"]
+            if timed_out_jobs:
+                timed_out_sources.append(f"{project['name']} (partial)")
+            if on_event and len(project_ids) > 1:
+                _emit(on_event, "ping", {})
             extras: list[tuple[str, str, list[GraphEvidence]]] = []
             if answer_shape == "api_contract":
                 extras.append(
@@ -1573,7 +1611,7 @@ class RetrievalService:
             max_items=limit,
         )
         self._attach_activation(route, activation)
-        return activation.evidence, searched
+        return activation.evidence, searched, timed_out_sources
 
     @staticmethod
     def _attach_activation(route: RouteResult, activation: Any) -> None:

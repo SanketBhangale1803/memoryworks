@@ -1669,6 +1669,7 @@ input:focus, textarea:focus, select:focus { border-color: var(--accent); box-sha
 @keyframes ws-pulse { 0%,100%{opacity:.28;transform:translateY(0)} 50%{opacity:1;transform:translateY(-3px)} }
 
 .ws-alert { padding:13px 15px; border:1px solid var(--accent-line); border-radius:12px; background:var(--red-wash); color:var(--maroon); font-size:13px; line-height:1.6; }
+.ws-source-gap { margin:8px 2px 0; color:var(--ink-faint); font-size:13px; line-height:1.5; }
 .ws-import { display:flex; flex-direction:column; align-items:flex-start; gap:10px; padding:13px 15px; border:1px solid var(--line); border-radius:12px; background:var(--bg); font-size:13.5px; line-height:1.6; }
 .ws-import.succeeded { border-color:var(--accent-line); }
 .ws-import.failed { border-color:var(--accent-line); background:var(--red-wash); color:var(--maroon); }

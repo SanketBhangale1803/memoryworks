@@ -2007,7 +2007,11 @@ def _busy_message(workspace_id: str) -> str:
             f"MemoryWorks is busy: {count} {noun} still running, and answers are slow until "
             "they finish. Try again in a few minutes."
         )
-    return "This answer took too long. Try again, or ask something narrower."
+    return (
+        "This answer took too long to retrieve. This can happen when searching "
+        "many repositories or when some sources are temporarily slow. "
+        "Try asking about a specific repository, or ask again in a moment."
+    )
 
 
 @router.post("/ask/stream")
@@ -2054,9 +2058,26 @@ def ask_stream(request: AskRequest, authorization: str | None = Header(default=N
             events.put(("done", {"answer": result}))
         except AnswerCancelled:
             events.put(("cancelled", {}))
-        except Exception:  # noqa: BLE001 - the stream must end with an event
+        except TimeoutError:
+            logger.warning(
+                "Streamed answer hit retrieval timeout for project %s", request.project_id
+            )
+            events.put(
+                (
+                    "error",
+                    {
+                        "message": "The search took too long. Try asking about a specific repository."
+                    },
+                )
+            )
+        except Exception as exc:  # noqa: BLE001 - the stream must end with an event
             logger.exception("Streamed answer failed")
-            events.put(("error", {"message": "MemoryWorks could not finish this answer."}))
+            message = "MemoryWorks could not finish this answer."
+            if "timeout" in str(exc).casefold() or "timed out" in str(exc).casefold():
+                message = "The search took too long. Try asking about a specific repository."
+            elif "connection" in str(exc).casefold():
+                message = "Could not connect to a data source. Try again in a moment."
+            events.put(("error", {"message": message}))
 
     Thread(target=worker, daemon=True).start()
 
@@ -2066,7 +2087,10 @@ def ask_stream(request: AskRequest, authorization: str | None = Header(default=N
             yield json.dumps({"type": "start", "id": answer_id}) + "\n"
             while True:
                 try:
-                    kind, payload = events.get(timeout=1 if stop.is_set() else 10)
+                    # A byte at least this often. Vercel drops an external rewrite
+                    # after 120s with no bytes; Caddy must not gzip this stream
+                    # or these lines sit in the compressor and never leave.
+                    kind, payload = events.get(timeout=1 if stop.is_set() else 5)
                 except queue.Empty:
                     if stop.is_set():
                         yield json.dumps({"type": "cancelled"}) + "\n"
