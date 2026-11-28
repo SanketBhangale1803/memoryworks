@@ -119,6 +119,13 @@ test("the post-login surface is one chat with Ask and Agent modes", () => {
   assert.match(ask, /"\/api\/ask"/);
   assert.match(chat, /<AskTrace/);
   assert.match(chat, /<LiveDraft/);
+  // A proxy close is explained. The bare status and the old cut-off line are not
+  // what the person reads.
+  assert.match(ask, /askTransportMessage/);
+  assert.match(ask, /The connection closed before MemoryWorks finished this answer \(\$\{status\}\)/);
+  assert.match(ask, /ws-source-gap/);
+  assert.doesNotMatch(ask, /The answer was cut off before it finished/);
+  assert.doesNotMatch(ask, /Request failed \(\$\{response\.status\}\)/);
   // Agent mode is the agent-operations console, folded into the same window.
   assert.match(chat, /orgApi\.askStream/);
   assert.match(chat, /orgApi\.approvePlan/);

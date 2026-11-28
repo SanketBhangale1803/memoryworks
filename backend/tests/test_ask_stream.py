@@ -241,6 +241,9 @@ def test_stream_reports_partial_coverage_when_sources_are_slow(graph, monkeypatc
     assert events[-1]["type"] == "done"
     steps = [e for e in events if e["type"] == "step"]
     assert any("passage" in step.get("label", "").lower() for step in steps)
+    slow = next(step for step in steps if step["label"] == "Some connected sources were too slow")
+    assert "Skipped" in slow["detail"]
+    assert "Answering from the sources that responded" in slow["detail"]
 
 
 def test_stream_timeout_error_message_is_descriptive(graph, monkeypatch):

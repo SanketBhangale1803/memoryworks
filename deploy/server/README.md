@@ -150,8 +150,15 @@ replacing the two rewrites that target the `backend` service:
 Then remove the `backend` service from `vercel.json` and deploy. Before calling
 it done, check through the site: GitHub sign-in, listing repositories, a
 streamed answer in chat, and a large file upload. Vercel proxies external
-rewrites with its own body-size and duration limits; if uploads or long answers
-fail there, those calls must go to `api.<PUBLIC_DOMAIN>` directly.
+rewrites with its own body-size limit and a proxied request timeout of 120
+seconds on every plan. That timeout cannot be raised in the dashboard or in
+`vercel.json`. Streamed answers stay inside it: the API stops searching a slow
+source, keeps what it already has, and sends a keepalive line every few
+seconds. Caddy does not gzip those streams, or the keepalive never leaves the
+server. This deploy has no nginx and no systemd service timeout; Caddy is the
+only proxy on the VM, and it picks up `Caddyfile.api-only` when the `caddy`
+container is recreated. If a large upload still fails at Vercel's body-size
+limit, that call must go to `api.<PUBLIC_DOMAIN>` directly.
 
 Anonymous requests all arrive from Vercel's proxy, so they share one public
 rate-limit bucket (`API_RATE_LIMIT_PUBLIC_PER_MINUTE`); signed-in requests are

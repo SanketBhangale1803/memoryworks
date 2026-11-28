@@ -2081,7 +2081,10 @@ def ask_stream(request: AskRequest, authorization: str | None = Header(default=N
             yield json.dumps({"type": "start", "id": answer_id}) + "\n"
             while True:
                 try:
-                    kind, payload = events.get(timeout=1 if stop.is_set() else 10)
+                    # A byte at least this often. Vercel drops an external rewrite
+                    # after 120s with no bytes; Caddy must not gzip this stream
+                    # or these lines sit in the compressor and never leave.
+                    kind, payload = events.get(timeout=1 if stop.is_set() else 5)
                 except queue.Empty:
                     if stop.is_set():
                         yield json.dumps({"type": "cancelled"}) + "\n"

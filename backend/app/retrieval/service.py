@@ -304,13 +304,18 @@ class RetrievalService:
             evidence = self._security_trim_evidence(
                 evidence, scope_service, project_id, allowed_team_ids
             )
-            detail = _source_summary(evidence)
             if timed_out:
-                slow_note = f" (slow: {', '.join(timed_out[:3])})"
-                detail = (detail + slow_note) if detail else slow_note.strip(" ()")
+                skipped = ", ".join(timed_out[:5])
+                extra = len(timed_out) - 5
+                if extra > 0:
+                    skipped += f" and {extra} more"
+                step(
+                    "Some connected sources were too slow",
+                    f"Skipped {skipped}. Answering from the sources that responded.",
+                )
             step(
                 f"Read {_plural(len(evidence), 'relevant passage')}",
-                detail,
+                _source_summary(evidence),
             )
             # Structured repository questions are answered deterministically from
             # manifests and code evidence. Free-form operational questions may use

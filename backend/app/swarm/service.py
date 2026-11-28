@@ -32,7 +32,7 @@ logger = logging.getLogger(__name__)
 
 TOKEN_RE = re.compile(r"[A-Za-z][A-Za-z0-9_.@/-]{2,}")
 
-DEFAULT_JOB_TIMEOUT_SECONDS = 30.0
+DEFAULT_JOB_TIMEOUT_SECONDS = 15.0
 STOP_WORDS = {
     "about",
     "after",
