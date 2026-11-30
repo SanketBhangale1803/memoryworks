@@ -17,6 +17,9 @@ Three properties make this trustworthy enough to gate real work on:
 * **Never silently empty.** When memory holds nothing, the verdict says so
   explicitly rather than returning a confident-looking empty brief, because
   "nothing found" and "nothing to worry about" are opposite instructions.
+  And "nothing found" is only said when retrieval actually worked:
+  ``failure_state`` reports ``none``, ``partial``, or ``retrieval_failed``,
+  and a dead index sends the change to a person instead of reading as empty.
 """
 
 from __future__ import annotations
@@ -121,8 +124,9 @@ def build(
     """
     resolved_service = (service or _infer_service(task)).strip()
     intent = _consequential_intent(task)
+    health = _Health()
 
-    relevant = _search(search, task, project_id, limit=limit * 2)
+    relevant = _search(search, task, project_id, limit=limit * 2, health=health)
 
     # The kind-scoped pulls only run when a component is named. Without one they
     # return every decision and incident in the workspace, and presenting another
@@ -131,20 +135,22 @@ def build(
     # the briefing falls back to relevance alone and says so in open_questions.
     scoped = bool(resolved_service)
     constraints = (
-        _gather(list_by_kind, CONSTRAINT_KINDS, resolved_service, project_id, limit)
+        _gather(list_by_kind, CONSTRAINT_KINDS, resolved_service, project_id, limit, health)
         if scoped
         else []
     )
     history = (
-        _gather(list_by_kind, HISTORY_KINDS, resolved_service, project_id, limit) if scoped else []
+        _gather(list_by_kind, HISTORY_KINDS, resolved_service, project_id, limit, health)
+        if scoped
+        else []
     )
     structure = (
-        _gather(list_by_kind, STRUCTURE_KINDS, resolved_service, project_id, limit)
+        _gather(list_by_kind, STRUCTURE_KINDS, resolved_service, project_id, limit, health)
         if scoped
         else []
     )
     procedures = (
-        _gather(list_by_kind, PROCEDURE_KINDS, resolved_service, project_id, limit)
+        _gather(list_by_kind, PROCEDURE_KINDS, resolved_service, project_id, limit, health)
         if scoped
         else []
     )
@@ -178,8 +184,22 @@ def build(
         rules=_dedupe([*constraints, *structure], limit=limit * 2),
     )
     known = bool(must_read or all_constraints or all_prior or structure or procedures)
+    precedent_skills = _precedents(precedents, task, health)
+    failure_state = health.state()
+    if failure_state == "retrieval_failed":
+        # Every memory pull failed, so "nothing is known" would be a statement
+        # about a dead index, not about the company. The change goes to a person.
+        approvals = [
+            "Company memory could not be searched (retrieval failed), so nothing about "
+            "this change is known. A person has to confirm before acting.",
+            *approvals,
+        ][:4]
     verdict = _verdict(
-        known=known, approvals=approvals, constraints=all_constraints, prior=all_prior
+        known=known,
+        approvals=approvals,
+        constraints=all_constraints,
+        prior=all_prior,
+        retrieval_failed=failure_state == "retrieval_failed",
     )
 
     # Each memory then appears in exactly one group. Repeating a record under
@@ -197,7 +217,7 @@ def build(
         "service": resolved_service or None,
         "project_id": project_id or None,
         "verdict": verdict,
-        "headline": _headline(verdict, resolved_service, all_prior, all_constraints),
+        "headline": _headline(verdict, resolved_service, all_prior, all_constraints, failure_state),
         "consequential_action": intent or None,
         "must_read": [
             _cite(unit, "Directly matches what you are about to do") for unit in must_read
@@ -218,12 +238,13 @@ def build(
             _cite(unit, "An established procedure exists — follow it instead of improvising")
             for unit in shown_procedures
         ],
-        "precedents": _precedents(precedents, task),
+        "precedents": precedent_skills,
         "requires_approval": approvals,
         # Safe actions read the full procedure and structure sets: advice must not
         # change because a record was promoted into the lead list.
         "safe_actions": _safe_actions(procedures, structure, resolved_service),
-        "open_questions": _open_questions(known, resolved_service, intent),
+        "open_questions": _open_questions(known, resolved_service, intent, failure_state),
+        "failure_state": failure_state,
         "memory_count": len(
             lead
             | {
@@ -239,17 +260,51 @@ def build(
     }
 
 
+class _Health:
+    """Counts the memory pulls a briefing tried and how many of them failed.
+
+    Precedent lookups are tracked separately: they read the outcome ledger, not
+    company memory, so their failure can make a briefing partial but never makes
+    memory look unreachable.
+    """
+
+    def __init__(self) -> None:
+        self.attempted = 0
+        self.failed = 0
+        self.precedents_failed = False
+
+    def ran(self, ok: bool) -> None:
+        self.attempted += 1
+        if not ok:
+            self.failed += 1
+
+    def state(self) -> str:
+        if self.failed and self.failed >= self.attempted:
+            return "retrieval_failed"
+        if self.failed or self.precedents_failed:
+            return "partial"
+        return "none"
+
+
 def _search(
-    search: Callable[..., dict[str, Any]], task: str, project_id: str, limit: int
+    search: Callable[..., dict[str, Any]],
+    task: str,
+    project_id: str,
+    limit: int,
+    health: _Health,
 ) -> list[dict[str, Any]]:
     if not _tokens(task):
         return []
     try:
-        return list(search(task, project_id=project_id, limit=limit).get("results") or [])
+        found = list(search(task, project_id=project_id, limit=limit).get("results") or [])
     except Exception:
         # A briefing missing its relevance pass is degraded but still useful; a
-        # briefing that raises leaves the agent with nothing at all.
+        # briefing that raises leaves the agent with nothing at all. The failure
+        # is reported in failure_state rather than passing for an empty result.
+        health.ran(False)
         return []
+    health.ran(True)
+    return found
 
 
 def _gather(
@@ -258,13 +313,16 @@ def _gather(
     service: str,
     project_id: str,
     limit: int,
+    health: _Health,
 ) -> list[dict[str, Any]]:
     found: list[dict[str, Any]] = []
     for kind in kinds:
         try:
             units = list_by_kind(kind, project_id)
         except Exception:
+            health.ran(False)
             continue
+        health.ran(True)
         found.extend(_for_service(units, service))
     found.sort(key=lambda unit: str(unit.get("updated_at") or ""), reverse=True)
     return found[: limit * 2]
@@ -350,11 +408,12 @@ def _cite(unit: dict[str, Any], why: str) -> dict[str, Any]:
 
 
 def _precedents(
-    precedents: Callable[[str], list[dict[str, Any]]], task: str
+    precedents: Callable[[str], list[dict[str, Any]]], task: str, health: _Health
 ) -> list[dict[str, Any]]:
     try:
         found = precedents(task)
     except Exception:
+        health.precedents_failed = True
         return []
     return [
         {
@@ -415,7 +474,12 @@ def _verdict(
     approvals: list[str],
     constraints: list[dict[str, Any]],
     prior: list[dict[str, Any]],
+    retrieval_failed: bool = False,
 ) -> str:
+    if retrieval_failed:
+        # Not "no_memory": nothing was learned about the company, so the only
+        # safe reading is that a person decides.
+        return "requires_approval"
     if not known:
         return "no_memory"
     if approvals:
@@ -430,8 +494,20 @@ def _headline(
     service: str,
     prior: list[dict[str, Any]],
     constraints: list[dict[str, Any]],
+    failure_state: str = "none",
 ) -> str:
     where = f" for {service}" if service else ""
+    if failure_state == "retrieval_failed":
+        return (
+            f"Company memory could not be searched{where} — retrieval failed, so this says "
+            "nothing about what the company knows. Get a person's decision before changing "
+            "anything, and retry the briefing."
+        )
+    if verdict == "no_memory" and failure_state == "partial":
+        return (
+            f"Company memory returned nothing{where}, but part of the search failed, so this "
+            "may be incomplete. Confirm with a person before changing anything."
+        )
     if verdict == "no_memory":
         return (
             f"Company memory holds nothing{where} about this yet. Treat this as unknown "
@@ -468,9 +544,16 @@ def _safe_actions(
     return actions[:4]
 
 
-def _open_questions(known: bool, service: str, intent: str) -> list[str]:
+def _open_questions(
+    known: bool, service: str, intent: str, failure_state: str = "none"
+) -> list[str]:
     questions: list[str] = []
-    if not known:
+    if failure_state != "none":
+        questions.append(
+            "Part or all of the memory search failed. Retry the briefing once retrieval "
+            "is healthy before relying on what is missing from it."
+        )
+    elif not known:
         questions.append(
             "Nothing in company memory covers this. Who owns it, and should it be recorded?"
         )

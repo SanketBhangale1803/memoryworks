@@ -41,7 +41,7 @@ SUMMARY_LIMIT = 60_000  # GitHub caps check output.summary at 65,535 characters
 MAX_FILE_PAGES = 30  # GitHub returns at most 3,000 files for a pull request
 
 # failure_state values that positively state retrieval worked. Anything else —
-# including the field being absent, as it is today — is not proof of health.
+# including the field being absent (an older server) — is not proof of health.
 HEALTHY_FAILURE_STATES = frozenset({"none", "healthy"})
 
 CITED_GROUPS = (
@@ -244,9 +244,10 @@ def assess(
                 "neutral",
                 "No applicable company memory — this is not permission",
             )
-        # Today the API cannot tell an empty memory from a failed index. Saying
-        # "company memory holds nothing" when the index is down would be a
-        # confident wrong answer, so the check fails instead.
+        # Without a healthy failure_state (an older server, or a partial
+        # search) an empty result cannot be told apart from a failed index.
+        # Saying "company memory holds nothing" then would be a confident
+        # wrong answer, so the check fails instead.
         return Assessment(
             "unavailable",
             "failure",

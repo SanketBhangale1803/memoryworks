@@ -2375,7 +2375,9 @@ def create_briefing(
             "answer": brief["headline"],
             "answer_scope": "briefing",
             "answer_kind": brief["verdict"],
-            "answer_sufficient": brief["verdict"] != "no_memory",
+            # A failed retrieval did not answer anything, whatever its verdict.
+            "answer_sufficient": brief["verdict"] != "no_memory"
+            and brief["failure_state"] != "retrieval_failed",
             "evidence": _briefing_evidence(brief),
             "confidence": 0.0,
             "context_envelope": {},
@@ -2392,9 +2394,19 @@ def create_briefing(
         f"Briefing ({brief['verdict']}): {request.task[:80]}",
         request.project_id or None,
         actor=str(principal["id"]),
-        payload={"briefing_id": briefing_id, "verdict": brief["verdict"]},
+        payload={
+            "briefing_id": briefing_id,
+            "verdict": brief["verdict"],
+            "failure_state": brief["failure_state"],
+        },
     )
-    return {**brief, "briefing_id": briefing_id or None}
+    return {
+        **brief,
+        "briefing_id": briefing_id or None,
+        # record_context is best-effort and returns "" when the ledger write
+        # fails; say so instead of implying the outcome loop can close.
+        "instrumentation_status": "recorded" if briefing_id else "not_recorded",
+    }
 
 
 @router.post("/briefings/outcome")

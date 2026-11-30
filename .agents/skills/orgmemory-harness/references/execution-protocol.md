@@ -23,7 +23,7 @@ The backend currently accepts this shape at `POST /api/briefings`:
 
 The example is a request schema, not permission to change a service. Use discovered `get_orgmemory_briefing` when available. If the tool is missing but an authorized HTTP connection exists, inspect the route/schema and call that API through the available client. Preserve credentials in the client's secret mechanism; never put them in the checkpoint or command output.
 
-Save the returned briefing ID, source/memory references, verdict, approval reasons, open questions, project/service identity, and known revision. Check both verdict and reasons: a missing-memory verdict can still carry consequential-action warnings. The existing implementation does not yet distinguish every retrieval failure from absent memory; do not infer retrieval health from `no_memory` alone.
+Save the returned briefing ID, source/memory references, verdict, approval reasons, open questions, project/service identity, and known revision. Check both verdict and reasons: a missing-memory verdict can still carry consequential-action warnings. Read `failure_state` before trusting an empty briefing: `none` means retrieval worked, `partial` means some memory pulls failed (evidence shown is real but may be incomplete), and `retrieval_failed` means memory could not be searched at all (the verdict is then `requires_approval`, never `no_memory`). `instrumentation_status: not_recorded` means the ledger row was not written, so the outcome cannot be closed against this briefing.
 
 | Response | Harness behavior |
 |---|---|

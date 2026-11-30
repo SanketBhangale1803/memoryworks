@@ -185,7 +185,7 @@ def test_the_same_pull_request_sha_twice_opens_one_ledger_row_and_one_check(work
     assert len(gh.comments) == 1
 
 
-def test_an_empty_briefing_fails_the_check_as_unavailable_not_no_memory(workspace):
+def test_a_healthy_empty_briefing_is_a_neutral_no_memory_check(workspace):
     gh = FakeGitHub()
 
     with _api(workspace["key"]) as client:
@@ -197,9 +197,38 @@ def test_an_empty_briefing_fails_the_check_as_unavailable_not_no_memory(workspac
             project_id=workspace["project_id"],
         )
 
-    # The route cannot yet tell an empty index from a failed one, so the check
-    # must not tell a reviewer that company memory holds nothing.
+    # Retrieval worked and found nothing: the route says so with
+    # failure_state="none", so the check may report no_memory — as a neutral
+    # result that is explicitly not permission.
     assert result.briefing["verdict"] == "no_memory"
+    assert result.briefing["failure_state"] == "none"
+    assert result.state == "no_memory"
+    assert gh.check_runs[1]["conclusion"] == "neutral"
+    assert "not permission" in gh.check_runs[1]["output"]["title"]
+
+
+def test_a_dead_index_fails_the_check_as_unavailable_not_no_memory(workspace, monkeypatch):
+    from app.api import routes
+
+    def exploding(*args, **kwargs):
+        raise RuntimeError("index unavailable")
+
+    monkeypatch.setattr(routes, "_memory_search_core", exploding)
+    monkeypatch.setattr(routes.company_memory, "list", exploding)
+    gh = FakeGitHub()
+
+    with _api(workspace["key"]) as client:
+        result = github_check.run(
+            event=_pull_request_event(),
+            github=gh.api(),
+            memoryworks=client,
+            service="payments-service",
+            project_id=workspace["project_id"],
+        )
+
+    # A failed index must never tell a reviewer that company memory holds nothing.
+    assert result.briefing["failure_state"] == "retrieval_failed"
+    assert result.briefing["verdict"] != "no_memory"
     assert result.state == "unavailable"
     assert gh.check_runs[1]["conclusion"] == "failure"
     assert gh.check_runs[1]["output"]["title"].startswith("Briefing unavailable")

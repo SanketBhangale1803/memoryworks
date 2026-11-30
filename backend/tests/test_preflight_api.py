@@ -224,3 +224,81 @@ def test_signed_github_workflow_closes_the_latest_matching_briefing(graph, monke
         ]
     assert action_keys == outcome_keys
     assert len(set(outcome_keys)) == 4
+
+
+def test_a_dead_index_is_served_and_exported_as_a_retrieval_failure(graph, monkeypatch):
+    from app.api import routes
+
+    owner = create_dev_session("dead-index@example.com", "Dead Index")
+    workspace = create_workspace("Dead Index Workspace", owner["token"])
+    project_id = IngestionService(graph, HCAGAdapter(graph), AuditService()).create_project(
+        "Payments"
+    )
+    with connect() as conn:
+        conn.execute("INSERT INTO workspace_projects VALUES (?,?)", (workspace["id"], project_id))
+    key = create_api_key("Dead index client", workspace["id"], owner["user"]["id"])
+    headers = {"Authorization": f"Bearer {key['api_key']}"}
+    client = TestClient(app)
+
+    def exploding(*args, **kwargs):
+        raise RuntimeError("index unavailable")
+
+    monkeypatch.setattr(routes, "_memory_search_core", exploding)
+    monkeypatch.setattr(routes.company_memory, "list", exploding)
+
+    served = client.post(
+        "/api/briefings",
+        headers=headers,
+        json={
+            "task": "look into payments latency",
+            "service": "payments",
+            "project_id": project_id,
+            "surface": "contract_test",
+        },
+    )
+    assert served.status_code == 200
+    briefing = served.json()
+    assert briefing["failure_state"] == "retrieval_failed"
+    assert briefing["verdict"] == "requires_approval"
+    assert briefing["instrumentation_status"] == "recorded"
+
+    closed = client.post(
+        "/api/briefings/outcome",
+        headers=headers,
+        json={
+            "briefing_id": briefing["briefing_id"],
+            "action": "plan_changed",
+            "outcome": "abandoned",
+            "target": "fixture/payments#2",
+            "surface": "contract_test",
+        },
+    )
+    assert closed.status_code == 200
+    exported = client.get("/api/outcomes/export?labelled_only=true&limit=10", headers=headers)
+    assert exported.status_code == 200
+    [record] = [
+        item
+        for item in exported.json()["records"]
+        if item["context_event_id"] == briefing["briefing_id"]
+    ]
+    assert record["answer_kind"] != "no_memory"
+    assert "holds nothing" not in record["answer"]
+    assert "could not be searched" in record["answer"]
+
+
+def test_a_failed_ledger_write_is_reported_on_the_briefing(graph, monkeypatch):
+    from app.api import routes
+
+    owner = create_dev_session("ledger-down@example.com", "Ledger Down")
+    workspace = create_workspace("Ledger Down Workspace", owner["token"])
+    key = create_api_key("Ledger down client", workspace["id"], owner["user"]["id"])
+    monkeypatch.setattr(routes, "record_context", lambda **kwargs: "")
+
+    served = TestClient(app).post(
+        "/api/briefings",
+        headers={"Authorization": f"Bearer {key['api_key']}"},
+        json={"task": "look into payments latency", "surface": "contract_test"},
+    )
+    assert served.status_code == 200
+    assert served.json()["briefing_id"] is None
+    assert served.json()["instrumentation_status"] == "not_recorded"

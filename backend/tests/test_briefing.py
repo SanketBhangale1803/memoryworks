@@ -173,8 +173,88 @@ def test_a_failing_retrieval_degrades_the_briefing_instead_of_raising():
         list_by_kind=exploding,
         precedents=exploding,
     )
-    assert brief["verdict"] == "no_memory"
+    # A dead index is not an empty one: "company memory holds nothing" would be
+    # a confident wrong answer, so the briefing says retrieval failed and asks
+    # for a person instead.
+    assert brief["failure_state"] == "retrieval_failed"
+    assert brief["verdict"] != "no_memory"
+    assert brief["verdict"] == "requires_approval"
     assert brief["requires_approval"], "a consequential intent stays gated even with no evidence"
+    assert "holds nothing" not in brief["headline"]
+    assert "could not be searched" in brief["headline"]
+
+
+def test_a_failing_retrieval_without_a_consequential_intent_still_needs_a_person():
+    def exploding(*args, **kwargs):
+        raise RuntimeError("index unavailable")
+
+    brief = briefing.build(
+        task="look into payments latency",
+        service="payments",
+        project_id="prj_1",
+        search=exploding,
+        list_by_kind=exploding,
+        precedents=lambda task: [],
+    )
+    assert brief["failure_state"] == "retrieval_failed"
+    assert brief["verdict"] == "requires_approval"
+    assert any("could not be searched" in reason for reason in brief["requires_approval"])
+
+
+def test_a_partial_retrieval_failure_keeps_the_evidence_it_found():
+    corpus = [
+        unit("mem_policy", "policy", "payments pool changes need review", "payments"),
+        unit("mem_incident", "incident", "payments pool exhaustion", "payments"),
+    ]
+
+    def exploding_search(*args, **kwargs):
+        raise RuntimeError("lexical index unavailable")
+
+    brief = briefing.build(
+        task="restart the payments connection pool",
+        service="payments",
+        project_id="prj_1",
+        search=exploding_search,
+        list_by_kind=lambda kind, project_id: [u for u in corpus if u["type"] == kind],
+        precedents=lambda task: [],
+    )
+    assert brief["failure_state"] == "partial"
+    assert brief["verdict"] == "requires_approval", "partial failure never downgrades a gate"
+    shown = {
+        item["memory_id"]
+        for group in ("must_read", "constraints", "prior_incidents")
+        for item in brief[group]
+    }
+    assert {"mem_policy", "mem_incident"} <= shown
+
+
+def test_an_empty_result_after_a_partial_failure_does_not_claim_memory_is_empty():
+    def exploding_search(*args, **kwargs):
+        raise RuntimeError("lexical index unavailable")
+
+    brief = briefing.build(
+        task="look into payments latency",
+        service="payments",
+        project_id="prj_1",
+        search=exploding_search,
+        list_by_kind=lambda kind, project_id: [],
+        precedents=lambda task: [],
+    )
+    assert brief["failure_state"] == "partial"
+    assert "holds nothing" not in brief["headline"]
+
+
+def test_a_healthy_briefing_reports_no_failure():
+    brief = briefing.build(
+        task="look into payments latency",
+        service="payments",
+        project_id="prj_1",
+        search=lambda *a, **k: {"results": []},
+        list_by_kind=lambda kind, project_id: [],
+        precedents=lambda task: [],
+    )
+    assert brief["failure_state"] == "none"
+    assert brief["verdict"] == "no_memory"
 
 
 def test_relevance_hits_stay_within_the_named_service_and_its_dependencies():
