@@ -4,7 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
-from app.core.activity import answering, wait_for_answers
+from app.core.activity import answering, answers_in_progress, wait_for_answers
 from app.core.config import settings
 from app.llm import LLMUnavailable, carry_budget, llm_budget, providers
 from app.llm.limits import llm_slot, reset_limits
@@ -123,17 +123,21 @@ def test_a_model_reply_that_trickles_in_is_cut_off_at_the_deadline(monkeypatch):
 
 def test_imports_wait_for_an_answer_in_progress_but_not_forever(graph):
     """The register is in the database, so a worker process sees the API's answers."""
-    finished = threading.Event()
+    registered = threading.Event()
 
     def answer():
         with answering():
+            registered.set()
             time.sleep(0.5)
-        finished.set()
 
-    threading.Thread(target=answer).start()
-    time.sleep(0.05)
+    worker = threading.Thread(target=answer)
+    worker.start()
+    # Synchronise on the register row itself, not on a sleep, so the test
+    # holds under a loaded parallel run.
+    assert registered.wait(5)
     waited = wait_for_answers(5)
-    assert finished.is_set()
+    worker.join(5)
+    assert answers_in_progress() == 0
     assert 0.3 < waited < 2
 
     with answering():

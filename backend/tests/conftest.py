@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import os
 import sys
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -10,6 +12,15 @@ sys.path.insert(0, str(BACKEND))
 
 from app.core.config import settings
 from app.graph.memory_graph import InMemoryGraphStore, set_graph_store
+from app.retrieval.semantic import get_reranker, get_semantic_provider
+
+# Test modules import ``app.main`` (which runs ``init_db()``) at collection
+# time, before any fixture can point SQLite somewhere private. Without this,
+# every pytest-xdist worker migrates the same default ``data/runbook.db`` at
+# once ("database schema has changed") and tests write into the developer's
+# real database. Give each worker its own throwaway file up front.
+_WORKER = os.getenv("PYTEST_XDIST_WORKER", "main")
+settings.sqlite_path = Path(tempfile.mkdtemp(prefix=f"memoryworks-tests-{_WORKER}-")) / "test.db"
 
 
 @pytest.fixture
@@ -53,3 +64,14 @@ def hermetic_deployment_settings(monkeypatch):
     monkeypatch.setattr(settings, "org_memory_default_model_provider", "none")
     monkeypatch.setattr(settings, "org_memory_answer_candidates", 1)
     monkeypatch.setattr(settings, "org_memory_answer_judge_enabled", False)
+    # Local FastEmbed models exist on a developer machine (data/models) but not
+    # in CI, so a test that reached them passed or failed by machine — and by
+    # order, since a few tests switched them off globally and never back.
+    # Retrieval tests that need a reranker or embeddings inject their own.
+    monkeypatch.setattr(settings, "runbook_embedding_provider", "deterministic")
+    monkeypatch.setattr(settings, "runbook_reranker_provider", "disabled")
+    get_semantic_provider.cache_clear()
+    get_reranker.cache_clear()
+    yield
+    get_semantic_provider.cache_clear()
+    get_reranker.cache_clear()
