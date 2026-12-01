@@ -435,12 +435,24 @@ class GitHubConnector(Connector):
 
     def clone(self, source: str, target: Path) -> None:
         token = self.token()
+        parsed = urlparse(source)
+        # The GitHub token belongs to github.com only. A source on any other
+        # host (or a non-HTTPS scheme) must be cloned anonymously, so a caller
+        # cannot aim the credential at a host that will echo it back.
+        token_host = parsed.hostname if parsed.scheme == "https" else None
         env = None
         askpass = None
-        if token:
+        if token and token_host == "github.com":
             askpass = target.parent / ".runbook-askpass.sh"
             askpass.write_text(
-                '#!/bin/sh\ncase "$1" in *Username*) echo x-access-token;; *) echo "$RUNBOOK_GITHUB_TOKEN";; esac\n'
+                "#!/bin/sh\n"
+                'case "$1" in\n'
+                "  *Username*) echo x-access-token ;;\n"
+                # Only the prompt for github.com itself, not a look-alike
+                # such as github.com.evil.example: "...@github.com': ".
+                '  *@github.com\\\'*) echo "$RUNBOOK_GITHUB_TOKEN" ;;\n'
+                "  *) exit 1 ;;\n"
+                "esac\n"
             )
             askpass.chmod(0o700)
             env = {
@@ -451,7 +463,20 @@ class GitHubConnector(Connector):
             }
         try:
             result = subprocess.run(
-                ["git", "clone", "--depth", "1", source, str(target)],
+                [
+                    "git",
+                    # Ignore ambient helpers and refuse redirects, so the
+                    # credential cannot follow a repository to another host.
+                    "-c",
+                    "credential.helper=",
+                    "-c",
+                    "http.followRedirects=false",
+                    "clone",
+                    "--depth",
+                    "1",
+                    source,
+                    str(target),
+                ],
                 capture_output=True,
                 text=True,
                 timeout=180,

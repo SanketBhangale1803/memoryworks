@@ -22,6 +22,7 @@ from app.core.api_guard import APIGuardMiddleware
 from app.core.config import settings
 from app.core.database import init_db
 from app.core.logging import configure_logging
+from app.core.security_headers import SecurityHeadersMiddleware
 from app.graph.arcade_client import ArcadeDBUnavailable
 from app.orgops.seed import seed_launch_scenario
 
@@ -109,11 +110,14 @@ def root():
 
 
 # Wrap the entire ASGI app so even responses from ServerErrorMiddleware
-# go through the same CORS policy as ordinary responses.
-app = CORSMiddleware(
-    api,
-    allow_origins=allowed_origins,
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+# go through the same CORS policy as ordinary responses. Security headers sit
+# outside CORS so preflight and error responses carry them too.
+app = SecurityHeadersMiddleware(
+    CORSMiddleware(
+        api,
+        allow_origins=allowed_origins,
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
 )
