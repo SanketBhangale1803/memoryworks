@@ -1,16 +1,19 @@
-fastapi==0.115.6
+fastapi==0.165.0
 uvicorn[standard]==0.34.0
 pydantic==2.10.5
 pydantic-settings==2.7.1
 httpx==0.28.1
 python-multipart==0.0.32
 PyYAML==6.0.2
-python-dotenv==1.0.1
-cryptography==44.0.0
+python-dotenv==1.2.4
+cryptography==50.0.2
 boto3>=1.35,<2
 oci>=2.177,<3
-PyJWT[crypto]==2.10.1
+PyJWT[crypto]==2.15.1
 openai==1.59.6
-fastembed==0.7.3
+fastembed==0.9.1
 structlog==24.4.0
 pypdf>=5.1,<7
+# Security floors for transitive dependencies (fastembed -> pillow, oci -> pyOpenSSL).
+pillow>=13.0.0
+pyopenssl>=26.0.0

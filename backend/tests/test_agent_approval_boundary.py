@@ -12,7 +12,6 @@ from __future__ import annotations
 import re
 
 import pytest
-from fastapi.routing import APIRoute
 from fastapi.testclient import TestClient
 
 from app.audit import AuditService
@@ -24,6 +23,7 @@ from app.core.database import connect
 from app.hcag_adapter import HCAGAdapter
 from app.ingestion import IngestionService
 from app.main import app
+from tests.route_inventory import http_routes
 
 DECISION_PATHS = [
     "/api/connector-tool-calls/call_x/resolve",
@@ -96,16 +96,14 @@ def test_every_approval_route_is_behind_the_human_boundary():
         # Marking a watch finding handled is bookkeeping, not consent to act.
         "/api/org/watches/{watch_id}/findings/{finding_id}/resolve",
     }
-    api = app
-    while not hasattr(api, "routes"):
-        api = api.app
-    for route in api.routes:
-        if not isinstance(route, APIRoute) or not decision.search(route.path):
+    checked = 0
+    for path, _ in http_routes(app):
+        if not decision.search(path) or path in not_approvals:
             continue
-        if route.path in not_approvals:
-            continue
-        concrete = re.sub(r"\{[^}]+\}", "x", route.path)
-        assert HUMAN_DECISION_PATH.match(concrete), f"{route.path} lets agents decide"
+        concrete = re.sub(r"\{[^}]+\}", "x", path)
+        assert HUMAN_DECISION_PATH.match(concrete), f"{path} lets agents decide"
+        checked += 1
+    assert checked >= len(DECISION_PATHS)
 
 
 def test_a_read_scoped_token_cannot_change_state(workspace):
@@ -142,12 +140,5 @@ def test_a_write_scoped_token_can_change_state(workspace):
 
 
 def test_read_only_posts_are_real_routes():
-    api = app
-    while not hasattr(api, "routes"):
-        api = api.app
-    posts = {
-        route.path
-        for route in api.routes
-        if isinstance(route, APIRoute) and "POST" in route.methods
-    }
+    posts = {path for path, methods in http_routes(app) if "POST" in methods}
     assert posts >= MCP_READ_ONLY_POST_PATHS
