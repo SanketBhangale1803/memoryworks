@@ -51,6 +51,7 @@ const hostedTools = [
   ["orgmemory_get_work", "read", "Read a source-backed work package."],
   ["orgmemory_request_connector_action", "write", "Request an external write; always waits for human approval."],
   ["orgmemory_list_connector_action_requests", "read", "Those requests and their status."],
+  ["orgmemory_get_ingestion_job", "read", "Status and results of a queued import."],
   ["orgmemory_ingest_github_repo", "write", "Queue a GitHub repository import; return its job ID."],
   ["orgmemory_ingest_slack_channel", "write", "Queue a Slack channel import; return its job ID."],
   ["orgmemory_upload_source", "write", "Queue pasted source ingestion; return its job ID."],

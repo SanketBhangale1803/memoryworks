@@ -39,6 +39,7 @@ Then run `/mcp` in Claude Code and choose **Authenticate**; a browser window ope
 | `orgmemory_list_work` / `orgmemory_get_work` | `read` | Memory Work packages |
 | `orgmemory_request_connector_action` | `write` | Ask to write to a connected tool; always waits for approval |
 | `orgmemory_list_connector_action_requests` | `read` | Those requests and their status |
+| `orgmemory_get_ingestion_job` | `read` | Status and results of a queued import |
 | `orgmemory_ingest_github_repo` | `write` | Queue a GitHub repository import; return its job ID |
 | `orgmemory_ingest_slack_channel` | `write` | Queue a Slack channel import; return its job ID |
 | `orgmemory_upload_source` | `write` | Queue pasted source ingestion; return its job ID |
@@ -98,6 +99,7 @@ Hosted and self-hosted servers register the same catalog (the scopes are in
 | `orgmemory_list_work` / `orgmemory_get_work` | Read source-backed work packages |
 | `orgmemory_request_connector_action` | Ask to write to a connected tool — always waits for approval |
 | `orgmemory_list_connector_action_requests` | See those requests and their status |
+| `orgmemory_get_ingestion_job` | Status and results of an import queued by an ingest or upload tool |
 | `orgmemory_ingest_github_repo` | Queue a GitHub repository import; return its job ID |
 | `orgmemory_ingest_slack_channel` | Queue a Slack channel import; return its job ID |
 | `orgmemory_upload_source` | Queue pasted source ingestion; return its job ID |
@@ -107,8 +109,8 @@ Hosted and self-hosted servers register the same catalog (the scopes are in
 
 Import, upload, compile, create, and completion tools require `write` scope.
 Source imports return an ingestion `job_id` immediately; poll
-`GET /api/ingest/jobs/{job_id}` with the same workspace credentials for status
-and results. GitHub imports accept a GitHub repository URL or `owner/repo` slug;
+`orgmemory_get_ingestion_job` (or `GET /api/ingest/jobs/{job_id}` with the same
+workspace credentials) for status and results. GitHub imports accept a GitHub repository URL or `owner/repo` slug;
 MCP never accepts server filesystem paths. Work completion cannot bypass a
 pending human approval. Resolve approvals in the web app; connector writes
 still go through `orgmemory_request_connector_action` and a human.

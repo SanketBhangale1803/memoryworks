@@ -330,3 +330,28 @@ def test_outcome_rejects_a_read_only_oauth_token(monkeypatch) -> None:
         assert "write" in str(exc)
     else:  # pragma: no cover - a network call here would violate the tool contract
         raise AssertionError("read-only token unexpectedly reported an outcome")
+
+
+def test_an_agent_can_follow_a_queued_import_to_completion(monkeypatch) -> None:
+    seen: dict = {}
+    monkeypatch.setattr(
+        server,
+        "get_access_token",
+        lambda: SimpleNamespace(token="oauth_read", scopes=["read"]),
+    )
+
+    def request(method: str, url: str, **kwargs) -> httpx.Response:
+        seen.update(method=method, url=url, **kwargs)
+        return _response({"id": "job_1", "status": "completed"}, "/api/ingest/jobs/job_1")
+
+    monkeypatch.setattr(server.httpx, "request", request)
+
+    result = server.orgmemory_get_ingestion_job("job_1")
+
+    assert result["status"] == "completed"
+    assert seen["method"] == "GET"
+    assert seen["url"].endswith("/api/ingest/jobs/job_1")
+    assert seen["headers"]["Authorization"] == "Bearer oauth_read"
+
+    server.orgmemory_get_ingestion_job("../keys")
+    assert seen["url"].endswith("/api/ingest/jobs/..%2Fkeys")

@@ -479,13 +479,13 @@ orgmemory_get_project_profile          orgmemory_list_source_revisions
 orgmemory_get_service_profile          orgmemory_list_change_sets
 orgmemory_list_skills                  orgmemory_list_work
 orgmemory_get_work                     orgmemory_request_connector_action
-orgmemory_list_connector_action_requests
+orgmemory_list_connector_action_requests orgmemory_get_ingestion_job
 orgmemory_ingest_github_repo           orgmemory_ingest_slack_channel
 orgmemory_upload_source               orgmemory_compile_skill
 orgmemory_create_work                 orgmemory_complete_work_step
 ```
 
-Importing sources, compiling skills, and creating or completing work require `write` scope. Imports return a job ID; poll `/api/ingest/jobs/{job_id}` for results. GitHub MCP imports accept only a GitHub repository URL or `owner/repo` slug. Approvals remain human-only in the web app; connector writes still require a human-approved request.
+Importing sources, compiling skills, and creating or completing work require `write` scope. Imports return a job ID; poll `orgmemory_get_ingestion_job` for results. GitHub MCP imports accept only a GitHub repository URL or `owner/repo` slug. Approvals remain human-only in the web app; connector writes still require a human-approved request.
 
 Tool names keep the `orgmemory` prefix because MCP clients and agent prompts call them by name. Compatibility tools from the product's earlier direction stay hidden unless `ORGMEMORY_ENABLE_LEGACY_TOOLS=true`. The server reads `MEMORYWORKS_API_URL`, `MEMORYWORKS_API_KEY`, and `MEMORYWORKS_MCP_*`; the older `ORGMEMORY_*` and `RUNBOOK_*` names still work with a deprecation warning. See [`docs/MCP.md`](docs/MCP.md).
 
@@ -596,10 +596,10 @@ npm --prefix frontend test
 
 | Suite | Result |
 |---|---|
-| Backend (`pytest backend`) | 668 passed, 1 skipped (deliberate live-LLM contract test) |
+| Backend (`pytest backend`) | 691 passed, 1 skipped (deliberate live-LLM contract test) |
 | Frontend (`node:test`) | 43 passed |
 | Python SDK | 38 passed |
-| MCP server (`pytest mcp_server/tests`) | 19 passed |
+| MCP server (`pytest mcp_server/tests`) | 55 passed |
 | `ruff` / `black` / `tsc` | clean |
 | `next build` | succeeds |
 

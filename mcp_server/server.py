@@ -5,7 +5,7 @@ import os
 import re
 import warnings
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 import httpx
 from mcp.server.auth.middleware.auth_context import get_access_token
@@ -203,7 +203,7 @@ def orgmemory_ingest_github_repo(repo_url_or_path: str, project_name: str) -> di
     """Queue a GitHub repository import; return its ingestion job ID.
 
     Accepts a GitHub repository URL or owner/repo slug, never a server path.
-    Poll /api/ingest/jobs/{job_id} for completion.
+    Poll orgmemory_get_ingestion_job(job_id) for completion.
     """
     repository = _github_repository_url(repo_url_or_path)
     return call(
@@ -220,7 +220,7 @@ def orgmemory_ingest_github_repo(repo_url_or_path: str, project_name: str) -> di
 
 @mcp.tool(annotations=APPEND_ONLY, meta={"orgmemory/toolKind": "write"})
 def orgmemory_ingest_slack_channel(project_id: str, channel_id: str, limit: int = 200) -> dict:
-    """Queue a Slack channel import; return its job ID for /api/ingest/jobs/{job_id}."""
+    """Queue a Slack channel import; poll orgmemory_get_ingestion_job with its job ID."""
     return call(
         "POST",
         "/api/ingest/slack",
@@ -236,7 +236,7 @@ def orgmemory_ingest_slack_channel(project_id: str, channel_id: str, limit: int 
 
 @mcp.tool(annotations=APPEND_ONLY, meta={"orgmemory/toolKind": "write"})
 def orgmemory_upload_source(project_id: str, source_type: str, title: str, content: str) -> dict:
-    """Queue pasted source ingestion; return its job ID for /api/ingest/jobs/{job_id}."""
+    """Queue pasted source ingestion; poll orgmemory_get_ingestion_job with its job ID."""
     return call(
         "POST",
         "/api/ingest/upload",
@@ -450,6 +450,12 @@ def orgmemory_request_connector_action(
         {"arguments": arguments, "idempotency_key": idempotency_key},
         required_scope="write",
     )
+
+
+@mcp.tool(annotations=READ_ONLY, meta={"orgmemory/toolKind": "read"})
+def orgmemory_get_ingestion_job(job_id: str) -> dict:
+    """Status and results of an import queued by an ingest or upload tool."""
+    return call("GET", f"/api/ingest/jobs/{quote(job_id, safe='')}", required_scope="read")
 
 
 @mcp.tool(annotations=READ_ONLY, meta={"orgmemory/toolKind": "read"})
