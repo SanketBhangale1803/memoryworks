@@ -108,13 +108,17 @@ class APIGuardMiddleware(BaseHTTPMiddleware):
 
         # 2. Sliding-window rate limit per principal (or per client IP).
         if settings.api_rate_limit_enabled and path not in RATE_LIMIT_EXEMPT_PATHS:
-            identity = self._identity(request)
-            is_public = self._is_public(request)
-            limit = (
-                settings.api_rate_limit_public_per_minute
-                if is_public
-                else settings.api_rate_limit_per_minute
-            )
+            if path.startswith("/api/webhooks/"):
+                # Signed provider deliveries get their own allowance, so
+                # anonymous traffic sharing an address cannot starve them.
+                identity, limit = f"webhook:{path}", settings.api_rate_limit_per_minute
+            else:
+                identity = self._identity(request)
+                limit = (
+                    settings.api_rate_limit_public_per_minute
+                    if identity.startswith("ip:")
+                    else settings.api_rate_limit_per_minute
+                )
             allowed, retry_after = self._limiter.check(identity, limit, 60)
             if not allowed:
                 return JSONResponse(
@@ -125,33 +129,45 @@ class APIGuardMiddleware(BaseHTTPMiddleware):
         return await call_next(request)
 
     @staticmethod
-    def _identity(request: Request) -> str:
+    def _credential(request: Request) -> tuple[str, str]:
         authorization = request.headers.get("authorization", "")
         if authorization:
-            digest = hmac.new(
-                settings.jwt_secret.encode(), authorization.encode(), hashlib.sha256
-            ).hexdigest()[:32]
-            return f"auth:{digest}"
+            return "auth", authorization.removeprefix("Bearer ").removeprefix("bearer ").strip()
         api_key = request.headers.get("x-api-key", "")
         if api_key:
-            digest = hmac.new(
-                settings.jwt_secret.encode(), api_key.encode(), hashlib.sha256
-            ).hexdigest()[:32]
-            return f"key:{digest}"
+            return "key", api_key.strip()
         cookie = request.cookies.get(settings.session_cookie_name, "")
         if cookie:
-            digest = hmac.new(
-                settings.jwt_secret.encode(), cookie.encode(), hashlib.sha256
-            ).hexdigest()[:32]
-            return f"cookie:{digest}"
-        client = request.client.host if request.client else "unknown"
-        return f"ip:{quote(client)}"
+            return "cookie", cookie
+        return "", ""
 
     @staticmethod
-    def _is_public(request: Request) -> bool:
-        """A request is 'public' when it carries no recognizable credential."""
-        return not (
-            request.headers.get("authorization")
-            or request.headers.get("x-api-key")
-            or request.cookies.get(settings.session_cookie_name)
-        )
+    def _verified(token: str) -> bool:
+        # Imported lazily: the guard sits below the auth package in the stack.
+        from app.auth.api_keys import verify_api_key
+        from app.auth.app_auth import me_from_token
+        from app.auth.mcp_oauth import principal_from_mcp_token
+
+        try:
+            return bool(
+                me_from_token(token) or verify_api_key(token) or principal_from_mcp_token(token)
+            )
+        except Exception:  # noqa: BLE001 - an unverifiable credential is anonymous
+            return False
+
+    @classmethod
+    def _identity(cls, request: Request) -> str:
+        """Bucket per verified credential, otherwise per client address.
+
+        Only a credential that verifies earns its own bucket. Keying on the raw
+        header let anyone send a fresh made-up bearer token per request and get
+        a fresh allowance each time, which removed the limit entirely.
+        """
+        kind, token = cls._credential(request)
+        if token and cls._verified(token):
+            digest = hmac.new(
+                settings.jwt_secret.encode(), token.encode(), hashlib.sha256
+            ).hexdigest()[:32]
+            return f"{kind}:{digest}"
+        client = request.client.host if request.client else "unknown"
+        return f"ip:{quote(client)}"

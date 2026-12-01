@@ -9,4 +9,8 @@ RUN python -c "from fastembed import TextEmbedding; from fastembed.rerank.cross_
 COPY . .
 RUN mkdir -p /workspace/runbook/data /workspace/runbook/generated_runbooks
 EXPOSE 8000
-CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
+# Behind Caddy, the TCP peer is the proxy, so without --proxy-headers every
+# anonymous caller shared one rate-limit bucket. Which proxies to trust comes
+# from FORWARDED_ALLOW_IPS (uvicorn's default trusts only 127.0.0.1);
+# compose.production.yml sets it for the private network Caddy forwards from.
+CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--proxy-headers"]

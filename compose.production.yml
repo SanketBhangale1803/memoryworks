@@ -36,6 +36,10 @@ services:
       # The runner is not sandboxed; production stays fail-closed unless the
       # deployment explicitly opts into the isolated-executor profile.
       ORGMEMORY_EXECUTION_ENABLED: "false"
+      # Only Caddy publishes ports; the backend is reachable solely on this
+      # compose network, and Caddy overwrites X-Forwarded-For with the real
+      # peer. Trusting the network lets rate limits key on the caller.
+      FORWARDED_ALLOW_IPS: "*"
       API_URL: https://api.${PUBLIC_DOMAIN:?set PUBLIC_DOMAIN}
       FRONTEND_URL: https://app.${PUBLIC_DOMAIN:?set PUBLIC_DOMAIN}
       APP_BASE_URL: https://app.${PUBLIC_DOMAIN:?set PUBLIC_DOMAIN}
