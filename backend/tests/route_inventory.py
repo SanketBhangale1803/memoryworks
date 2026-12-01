@@ -13,21 +13,32 @@ from collections.abc import Iterator
 from starlette.routing import BaseRoute
 
 
-def _routes(routes: list[BaseRoute]) -> Iterator[tuple[str, frozenset[str]]]:
+def _flatten(routes: list[BaseRoute]) -> Iterator[BaseRoute]:
     for route in routes:
         contexts = getattr(route, "effective_route_contexts", None)
-        if contexts is not None:
-            for context in contexts() if callable(contexts) else contexts:
-                original = context.original_route
-                yield context.path, frozenset(getattr(original, "methods", None) or ())
-        elif hasattr(route, "path"):
-            yield route.path, frozenset(getattr(route, "methods", None) or ())
+        if contexts is None:
+            yield route
+            continue
+        for context in contexts() if callable(contexts) else contexts:
+            # Routers here are included without a prefix, so the original
+            # route's path is the served path.
+            assert context.original_route.path == context.path, context.path
+            yield context.original_route
 
 
-def http_routes(app) -> list[tuple[str, frozenset[str]]]:
+def all_routes(app) -> list[BaseRoute]:
+    """Every route object, included routers flattened (APIRoute for API routes)."""
     api = app
     while not hasattr(api, "routes"):
         api = api.app
-    found = list(_routes(api.routes))
+    found = list(_flatten(api.routes))
     assert len(found) > 100, f"route inventory found only {len(found)} routes"
     return found
+
+
+def http_routes(app) -> list[tuple[str, frozenset[str]]]:
+    return [
+        (route.path, frozenset(getattr(route, "methods", None) or ()))
+        for route in all_routes(app)
+        if hasattr(route, "path")
+    ]
