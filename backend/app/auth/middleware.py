@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import re
+
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
 from starlette.responses import JSONResponse
@@ -39,6 +41,37 @@ PUBLIC_DEMO_BLOCKED_MUTATION_PREFIXES = (
 )
 
 
+# POSTs that only read. A read-scoped MCP OAuth token may call these and every
+# GET; any other state-changing request needs the write scope. Default-deny, so
+# a new mutating route is protected without remembering to check scopes.
+MCP_READ_ONLY_POST_PATHS = {
+    "/api/ask",
+    "/api/ask/stream",
+    "/api/briefings",
+    "/api/org/ask",
+    "/api/org/ask/stream",
+    "/api/org/followups",
+    "/api/simulate",
+    "/api/correlate",
+}
+
+# Approvals are a person's decision. Agents (MCP OAuth tokens) and automation
+# (workspace API keys) may request and read them, never resolve them.
+HUMAN_DECISION_PATH = re.compile(
+    r"^/api/(?:"
+    r"connector-tool-calls/[^/]+/resolve"
+    r"|work/[^/]+/steps/[^/]+/resolve"
+    r"|org/plans/[^/]+/(?:approve|reject)"
+    r"|memory/proposals/[^/]+/resolve"
+    r"|memories/[^/]+/(?:approve|reject)"
+    r"|repository-refresh-requests/[^/]+/resolve"
+    r"|actions/(?:approve|deny)"
+    r")$"
+)
+
+SAFE_METHODS = {"GET", "HEAD", "OPTIONS"}
+
+
 class AuthenticationBoundaryMiddleware(BaseHTTPMiddleware):
     """Make authentication the default boundary for every application API."""
 
@@ -62,12 +95,40 @@ class AuthenticationBoundaryMiddleware(BaseHTTPMiddleware):
                 authorization = f"Bearer {cookie_token}"
 
         token = bearer_token(authorization)
-        if not token or (
-            not me_from_token(token)
-            and not verify_api_key(token)
-            and not principal_from_mcp_token(token)
-        ):
+        if not token:
             return JSONResponse({"detail": "Authentication required"}, status_code=401)
+        kind = ""
+        oauth = None
+        if me_from_token(token):
+            kind = "session"
+        elif verify_api_key(token):
+            kind = "api_key"
+        else:
+            oauth = principal_from_mcp_token(token)
+            if oauth:
+                kind = "mcp_oauth"
+        if not kind:
+            return JSONResponse({"detail": "Authentication required"}, status_code=401)
+        if kind != "session" and HUMAN_DECISION_PATH.match(path):
+            return JSONResponse(
+                {
+                    "detail": (
+                        "Approvals are made by a person in the MemoryWorks app; "
+                        "agent tokens and API keys cannot resolve them"
+                    )
+                },
+                status_code=403,
+            )
+        if (
+            oauth
+            and request.method not in SAFE_METHODS
+            and path not in MCP_READ_ONLY_POST_PATHS
+            and "write" not in (oauth.get("oauth_scopes") or [])
+        ):
+            return JSONResponse(
+                {"detail": "MCP OAuth token does not include the write scope"},
+                status_code=403,
+            )
         if (
             settings.public_demo_mode
             and request.method not in {"GET", "HEAD", "OPTIONS"}
