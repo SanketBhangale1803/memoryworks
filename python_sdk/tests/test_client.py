@@ -224,12 +224,12 @@ def test_memoryworks_env_names_win_and_orgmemory_names_still_work(monkeypatch):
 
     monkeypatch.delenv("MEMORYWORKS_API_KEY", raising=False)
     monkeypatch.delenv("MEMORYWORKS_API_URL", raising=False)
-    monkeypatch.setenv("ORGMEMORY_API_KEY", "om_live_old")
+    monkeypatch.setenv("ORGMEMORY_API_KEY", "mw_old")
     monkeypatch.setenv("ORGMEMORY_API_URL", "https://old.example/")
-    assert _api_key(None) == "om_live_old"
+    assert _api_key(None) == "mw_old"
     assert _base_url(None) == "https://old.example"
 
-    monkeypatch.setenv("MEMORYWORKS_API_KEY", "om_live_new")
+    monkeypatch.setenv("MEMORYWORKS_API_KEY", "mw_new")
     monkeypatch.setenv("MEMORYWORKS_API_URL", "https://memoryworks.app")
-    assert _api_key(None) == "om_live_new"
+    assert _api_key(None) == "mw_new"
     assert _base_url(None) == "https://memoryworks.app"

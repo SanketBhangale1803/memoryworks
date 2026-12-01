@@ -125,7 +125,7 @@ curl -X POST "$MEMORYWORKS_API_URL/api/keys" \\
 
 # Agents then authenticate as a bearer token:
 export MEMORYWORKS_API_URL=https://your-host
-export MEMORYWORKS_API_KEY=om_live_...`;
+export MEMORYWORKS_API_KEY=mw_...`;
 
 const modelConfig = `OPENROUTER_API_KEY=...          # GLM (default)
 GLM_MODEL=z-ai/glm-5.3-flash
@@ -192,7 +192,7 @@ const pythonExample = `from orgmemory import MemoryWorks
 
 memory = MemoryWorks(
     base_url="http://localhost:8000",
-    api_key="om_live_...",
+    api_key="mw_...",
 )
 
 context = memory.ask(
@@ -207,7 +207,7 @@ print(context.compiled_context)
 agent.run(context.compiled_context)`;
 
 const cliExample = `export MEMORYWORKS_API_URL=http://localhost:8000
-export MEMORYWORKS_API_KEY=om_live_...
+export MEMORYWORKS_API_KEY=mw_...
 
 orgmemory health
 orgmemory projects
@@ -234,7 +234,7 @@ const mcpConfig = `# Local stdio bridge against your own backend (API key):
       "command": "mcp_server/.venv/bin/python",
       "args": ["mcp_server/server.py", "--transport", "stdio"],
       "env": { "MEMORYWORKS_API_URL": "http://localhost:8000",
-               "MEMORYWORKS_API_KEY": "om_live_..." }
+               "MEMORYWORKS_API_KEY": "mw_..." }
     }
   }
 }`;
@@ -450,7 +450,7 @@ GOOGLE_REDIRECT_URI=http://localhost:8000/api/auth/google/callback`}
             <div className="docs-note">
               <strong>Agents and automation</strong>
               <span>
-                Workspace-scoped <code>om_live_…</code> API keys authenticate the CLI,
+                Workspace-scoped <code>mw_…</code> API keys authenticate the CLI,
                 the SDK, the local stdio MCP bridge, and server-side agents. Create one
                 under <code>POST /api/keys</code> and pass it as a bearer token. The hosted
                 MCP server is OAuth-only and does not accept API keys.

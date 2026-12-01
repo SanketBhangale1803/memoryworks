@@ -18,7 +18,7 @@ from orgmemory import MemoryWorks
 
 memory = MemoryWorks(
     base_url="http://localhost:8000",
-    api_key="om_live_...",
+    api_key="mw_...",
 )
 
 context = memory.ask(
@@ -56,7 +56,7 @@ The client also reads `MEMORYWORKS_API_URL` and `MEMORYWORKS_API_KEY` (the older
 
 ```bash
 export MEMORYWORKS_API_URL=http://localhost:8000
-export MEMORYWORKS_API_KEY=om_live_...
+export MEMORYWORKS_API_KEY=mw_...
 
 orgmemory health
 orgmemory projects

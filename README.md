@@ -427,7 +427,7 @@ The client reads `MEMORYWORKS_API_URL` and `MEMORYWORKS_API_KEY` (the older `ORG
 ```python
 from orgmemory import MemoryWorks
 
-memory = MemoryWorks(base_url="https://memoryworks.app", api_key="om_live_...")
+memory = MemoryWorks(base_url="https://memoryworks.app", api_key="mw_...")
 
 context = memory.ask(
     "prj_platform",
@@ -468,7 +468,7 @@ make mcp-http   # streamable HTTP on :8001, with OAuth
 claude mcp add --transport http memoryworks https://mcp.memoryworks.app/mcp
 ```
 
-ChatGPT, Claude, and the hosted tool list are in [Connect your agent](docs/MCP.md#connect-your-agent-hosted). An `om_live_…` API key is only for the local stdio bridge against your own backend. Hosted and self-hosted servers register the same tools:
+ChatGPT, Claude, and the hosted tool list are in [Connect your agent](docs/MCP.md#connect-your-agent-hosted). An `mw_…` API key is only for the local stdio bridge against your own backend. Hosted and self-hosted servers register the same tools:
 
 ```text
 get_orgmemory_briefing                 record_orgmemory_outcome
@@ -593,7 +593,7 @@ npm --prefix frontend test
 
 | Suite | Result |
 |---|---|
-| Backend (`pytest backend`) | 667 passed, 1 skipped (deliberate live-LLM contract test) |
+| Backend (`pytest backend`) | 668 passed, 1 skipped (deliberate live-LLM contract test) |
 | Frontend (`node:test`) | 43 passed |
 | Python SDK | 38 passed |
 | MCP server (`pytest mcp_server/tests`) | 19 passed |

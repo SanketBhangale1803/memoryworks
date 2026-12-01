@@ -52,7 +52,7 @@ python mcp_server/server.py --health
 Use `MEMORYWORKS_API_URL` and `MEMORYWORKS_API_KEY` (and `MEMORYWORKS_MCP_*` for
 the HTTP transport). The older `ORGMEMORY_*` and `RUNBOOK_*` names still work and
 emit a deprecation warning. The default backend URL is `http://localhost:8000`.
-`MEMORYWORKS_API_KEY` (an `om_live_…` workspace key) is used **only by the local
+`MEMORYWORKS_API_KEY` (an `mw_…` workspace key) is used **only by the local
 stdio bridge**; the HTTP transport accepts OAuth tokens and never falls back to it.
 
 The easiest setup is in the app: **Sources → AI tools** generates the exact

@@ -70,7 +70,7 @@ def test_importers_fail_closed_without_credentials(graph, monkeypatch):
 
 def test_api_key_lifecycle(graph):
     created = create_api_key("CI automation", workspace_id="ws_test")
-    assert created["api_key"].startswith("rbk_")
+    assert created["api_key"].startswith("mw_")
     assert created["key_prefix"] == created["api_key"][:12]
     assert created["workspace_id"] == "ws_test"
 
@@ -80,10 +80,36 @@ def test_api_key_lifecycle(graph):
     assert "key_hash" not in listed[0]
 
     assert verify_api_key(created["api_key"])["id"] == created["id"]
-    assert verify_api_key("rbk_wrong") is None
+    assert verify_api_key("mw_wrong") is None
 
     revoke_api_key(created["id"])
     assert verify_api_key(created["api_key"]) is None
     assert list_api_keys("ws_test")[0]["status"] == "revoked"
     with pytest.raises(ValueError):
         revoke_api_key(created["id"])
+
+
+def test_keys_issued_before_the_rename_keep_working(graph):
+    # Keys minted as rbk_… before the MemoryWorks rename are stored by hash
+    # alone, so they must keep authenticating after new keys switch to mw_.
+    import hashlib
+
+    from app.core.database import connect, utcnow
+
+    legacy = "rbk_" + "a" * 43
+    with connect() as conn:
+        conn.execute(
+            "INSERT INTO api_keys (id, workspace_id, name, key_prefix, key_hash, created_by, "
+            "created_at) VALUES (?,?,?,?,?,?,?)",
+            (
+                "key_legacy",
+                "ws_test",
+                "Legacy key",
+                legacy[:12],
+                hashlib.sha256(legacy.encode()).hexdigest(),
+                "",
+                utcnow(),
+            ),
+        )
+    assert verify_api_key(legacy)["id"] == "key_legacy"
+    assert create_api_key("New key", workspace_id="ws_test")["api_key"].startswith("mw_")

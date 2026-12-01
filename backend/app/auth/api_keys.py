@@ -13,7 +13,9 @@ from typing import Any
 
 from app.core.database import connect, new_id, row, rows, utcnow
 
-KEY_PREFIX = "rbk"
+# New keys read mw_… (MemoryWorks). Keys minted earlier as rbk_… keep working:
+# verification looks a key up by its hash, never by its prefix.
+KEY_PREFIX = "mw"
 
 
 def _hash(value: str) -> str:

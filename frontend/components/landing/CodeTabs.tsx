@@ -25,7 +25,7 @@ const TABS = [
 
 memory = MemoryWorks(
     base_url="https://memoryworks.app",
-    api_key="om_live_...",
+    api_key="mw_...",
 )
 
 context = memory.ask(
@@ -41,7 +41,7 @@ agent.run(context.compiled_context)`,
     label: "CLI",
     file: "terminal",
     code: `export MEMORYWORKS_API_URL=https://memoryworks.app
-export MEMORYWORKS_API_KEY=om_live_...
+export MEMORYWORKS_API_KEY=mw_...
 
 orgmemory projects
 orgmemory ask prj_platform "Who owns the ingest pipeline?"

@@ -138,7 +138,7 @@ Principals come from one of three places, all resolved to a workspace, user,
 and role (`owner`, `admin`, `member`):
 
 - a signed session cookie (browser, and therefore the in-browser agent tools);
-- an `om_live_…` API key (SDK, CLI, the local stdio MCP bridge; the hosted HTTP MCP server is OAuth-only);
+- an `mw_…` API key (SDK, CLI, the local stdio MCP bridge; the hosted HTTP MCP server is OAuth-only);
 - an MCP OAuth access token, issued by the backend's own authorization server
   (`/oauth/*`, dynamic client registration optional) and introspected by the
   MCP server.

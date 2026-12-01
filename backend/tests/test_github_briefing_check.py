@@ -237,7 +237,7 @@ def test_a_dead_index_fails_the_check_as_unavailable_not_no_memory(workspace, mo
 def test_a_rejected_api_key_fails_the_check_as_unavailable(workspace):
     gh = FakeGitHub()
 
-    with _api("rbk_not_a_real_key") as client:
+    with _api("mw_not_a_real_key") as client:
         result = github_check.run(event=_pull_request_event(), github=gh.api(), memoryworks=client)
 
     assert result.state == "unavailable"

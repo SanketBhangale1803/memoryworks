@@ -61,7 +61,7 @@ test("editor snippets connect over OAuth, never with an API key", () => {
   // /api/oauth/introspect), so a snippet carrying a workspace key always 401s.
   const ide = read("../components/IdeAccess.tsx");
   const clients = ide.slice(ide.indexOf("const CLIENTS"), ide.indexOf("export default"));
-  assert.doesNotMatch(clients, /Bearer|Authorization:|headers|api[_ ]?key|om_live|rbk_/i);
+  assert.doesNotMatch(clients, /Bearer|Authorization:|headers|api[_ ]?key|om_live|rbk_|mw_/i);
   assert.doesNotMatch(ide, /\/api\/keys"/, "the connect panel must not issue keys for MCP");
   for (const label of ["Claude Code", "Cursor", "VS Code", "Claude", "ChatGPT"]) {
     assert.match(clients, new RegExp(`label: "${label}"`));

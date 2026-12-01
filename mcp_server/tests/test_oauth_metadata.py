@@ -50,13 +50,13 @@ def test_http_transport_rejects_a_workspace_api_key(monkeypatch):
         return Inactive()
 
     monkeypatch.setattr(server.httpx.AsyncClient, "post", fake_post)
-    monkeypatch.setattr(server, "API_KEY", "rbk_configured_for_stdio")
+    monkeypatch.setattr(server, "API_KEY", "mw_configured_for_stdio")
     client = TestClient(server.mcp.streamable_http_app())
     response = client.post(
         "/mcp",
         json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
         headers={
-            "Authorization": "Bearer rbk_workspace_key",
+            "Authorization": "Bearer mw_workspace_key",
             "Accept": "application/json, text/event-stream",
         },
     )
