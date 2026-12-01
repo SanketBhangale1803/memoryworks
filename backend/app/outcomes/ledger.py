@@ -352,15 +352,12 @@ def stats(workspace_id: str, project_id: str = "") -> dict[str, Any]:
             "trainable_examples": 0,
         }
 
-    ids = {item["id"] for item in contexts}
-    actions = [
-        item for item in rows("SELECT * FROM action_events") if item["context_event_id"] in ids
-    ]
-    outcomes = [
-        item
-        for item in rows(f"SELECT * FROM outcome_events {_OUTCOME_ORDER}")
-        if item["context_event_id"] in ids
-    ]
+    # Filter children in SQL through the same context predicate. Loading every
+    # workspace's actions and outcomes to drop most of them in Python grew with
+    # the whole ledger, not with this workspace.
+    scope = f"context_event_id IN (SELECT id FROM context_events WHERE {where})"
+    actions = rows(f"SELECT * FROM action_events WHERE {scope}", params)
+    outcomes = rows(f"SELECT * FROM outcome_events WHERE {scope} {_OUTCOME_ORDER}", params)
 
     # Last outcome per context wins: an outcome can be revised (CI passes, then
     # the change is reverted) and the most recent observation is the true label.
@@ -412,22 +409,27 @@ def export_training_records(
         params += (project_id,)
 
     contexts = rows(
-        f"SELECT * FROM context_events WHERE {where} ORDER BY created_at DESC LIMIT ?",
+        f"SELECT * FROM context_events WHERE {where} ORDER BY created_at DESC, rowid DESC LIMIT ?",
         (*params, max(1, min(int(limit), 10_000))),
     )
     if not contexts:
         return []
 
-    ids = {item["id"] for item in contexts}
+    # The same page of contexts, selected in SQL, bounds the children read:
+    # a subquery rather than a bound id list, so a 10,000-row page never hits
+    # SQLite's parameter limit.
+    scope = (
+        "context_event_id IN (SELECT id FROM context_events "
+        f"WHERE {where} ORDER BY created_at DESC, rowid DESC LIMIT ?)"
+    )
+    page = (*params, max(1, min(int(limit), 10_000)))
     actions_by_context: dict[str, list[dict[str, Any]]] = {}
-    for item in rows("SELECT * FROM action_events ORDER BY created_at"):
-        if item["context_event_id"] in ids:
-            actions_by_context.setdefault(item["context_event_id"], []).append(item)
+    for item in rows(f"SELECT * FROM action_events WHERE {scope} ORDER BY created_at", page):
+        actions_by_context.setdefault(item["context_event_id"], []).append(item)
 
     outcomes_by_context: dict[str, list[dict[str, Any]]] = {}
-    for item in rows(f"SELECT * FROM outcome_events {_OUTCOME_ORDER}"):
-        if item["context_event_id"] in ids:
-            outcomes_by_context.setdefault(item["context_event_id"], []).append(item)
+    for item in rows(f"SELECT * FROM outcome_events WHERE {scope} {_OUTCOME_ORDER}", page):
+        outcomes_by_context.setdefault(item["context_event_id"], []).append(item)
 
     records = []
     for context in contexts:

@@ -314,3 +314,73 @@ def test_outcome_columns_migrate_an_existing_ledger(graph):
                 row["idempotency_key"]
                 for row in conn.execute(f"SELECT idempotency_key FROM {table} ORDER BY created_at")
             ] == ["", "retry-safe"]
+
+
+def test_stats_and_export_read_only_this_workspaces_rows(graph, monkeypatch):
+    from app.outcomes import ledger
+
+    _, project_id = _project(graph)
+    mine = record_context(
+        project_id=project_id, query="mine", result=_served(project_id), workspace_id=WORKSPACE
+    )
+    record_action(context_event_id=mine, action_type="accepted", workspace_id=WORKSPACE)
+    record_outcome(context_event_id=mine, outcome="succeeded", workspace_id=WORKSPACE)
+    for index in range(3):
+        theirs = record_context(
+            project_id=project_id,
+            query=f"theirs {index}",
+            result=_served(project_id),
+            workspace_id="wsp_other",
+        )
+        record_action(context_event_id=theirs, action_type="accepted", workspace_id="wsp_other")
+        record_outcome(context_event_id=theirs, outcome="failed", workspace_id="wsp_other")
+
+    seen: list[int] = []
+    real_rows = ledger.rows
+
+    def counting_rows(sql, params=()):
+        found = real_rows(sql, params)
+        if "FROM action_events" in sql or "FROM outcome_events" in sql:
+            seen.append(len(found))
+        return found
+
+    monkeypatch.setattr(ledger, "rows", counting_rows)
+
+    report = stats(WORKSPACE)
+    [record] = export_training_records(WORKSPACE)
+
+    assert report["actions"] == 1 and report["outcomes"] == 1
+    assert report["success_rate"] == 1.0
+    assert record["outcomes"][-1]["outcome"] == "succeeded"
+    # The other workspace's rows are filtered in SQL, never loaded and dropped.
+    assert seen and all(count == 1 for count in seen)
+
+
+def test_export_limit_bounds_the_children_it_reads(graph, monkeypatch):
+    from app.outcomes import ledger
+
+    _, project_id = _project(graph)
+    for index in range(4):
+        context_id = record_context(
+            project_id=project_id,
+            query=f"q{index}",
+            result=_served(project_id),
+            workspace_id=WORKSPACE,
+        )
+        record_outcome(context_event_id=context_id, outcome="succeeded", workspace_id=WORKSPACE)
+
+    seen: list[int] = []
+    real_rows = ledger.rows
+
+    def counting_rows(sql, params=()):
+        found = real_rows(sql, params)
+        if "FROM outcome_events" in sql:
+            seen.append(len(found))
+        return found
+
+    monkeypatch.setattr(ledger, "rows", counting_rows)
+
+    records = export_training_records(WORKSPACE, limit=2)
+
+    assert len(records) == 2
+    assert seen == [2]
