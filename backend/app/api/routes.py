@@ -54,6 +54,7 @@ from app.auth.app_auth import (
     list_workspaces,
     logout,
     me_from_token,
+    remove_member,
     request_email_login_code,
     send_invite_email,
     verify_email_login_code,
@@ -700,6 +701,21 @@ def invite(
         },
     )
     return result
+
+
+@router.delete("/workspaces/{workspace_id}/members/{user_id}")
+def remove_workspace_member(
+    workspace_id: str, user_id: str, authorization: str | None = Header(default=None)
+):
+    principal = _authorize_workspace(authorization, workspace_id, admin=True)
+    try:
+        return remove_member(workspace_id, user_id, principal["id"])
+    except PermissionError as exc:
+        raise HTTPException(403, str(exc)) from exc
+    except LookupError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except ValueError as exc:
+        fail(exc)
 
 
 @router.get("/workspaces/{workspace_id}/teams")

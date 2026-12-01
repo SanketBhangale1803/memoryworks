@@ -79,6 +79,24 @@ export default function Account() {
     }
   }
 
+  async function removeMember(member: WorkspaceMember) {
+    if (!user?.active_workspace_id || !member.user_id) return;
+    setBusy(true);
+    setNote("");
+    setPeopleError("");
+    try {
+      await api(`/api/workspaces/${user.active_workspace_id}/members/${member.user_id}`, {
+        method: "DELETE",
+      });
+      setNote(`Removed ${member.email} from this workspace.`);
+      await loadMembers();
+    } catch (exc) {
+      setPeopleError(errorMessage(exc));
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function signOut() {
     setSigningOut(true);
     try {
@@ -182,6 +200,16 @@ export default function Account() {
                           <span className={`badge ${member.status === "active" ? "success" : "warning"}`}>
                             {member.role} · {member.status}
                           </span>
+                          {member.user_id && member.status !== "removed" && member.user_id !== user.id && (
+                            <button
+                              className="button secondary"
+                              disabled={busy}
+                              aria-label={`Remove ${member.email}`}
+                              onClick={() => void removeMember(member)}
+                            >
+                              Remove
+                            </button>
+                          )}
                         </div>
                       ))}
                     </div>

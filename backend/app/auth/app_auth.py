@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import smtplib
+import sqlite3
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from email.message import EmailMessage
@@ -122,7 +123,8 @@ def create_oauth_session(
             (provider, external_id),
         ) or row("SELECT * FROM users WHERE email=?", (email,))
         user_id = user["id"] if user else new_id("usr")
-    _hydrate_user(user_id, email, display_name, provider, external_id)
+    with connect() as conn:
+        _hydrate_user(conn, user_id, email, display_name, provider, external_id)
     membership = row(
         "SELECT workspace_id FROM workspace_members WHERE user_id=? AND status='active' ORDER BY created_at LIMIT 1",
         (user_id,),
@@ -158,20 +160,24 @@ def _deterministic_demo_user_id(provider: str, external_id: str) -> str:
 
 
 def _hydrate_user(
-    user_id: str, email: str, display_name: str, provider: str, external_id: str
+    conn: sqlite3.Connection,
+    user_id: str,
+    email: str,
+    display_name: str,
+    provider: str,
+    external_id: str,
 ) -> None:
     """Idempotently make one user visible to this container's database."""
     now = utcnow()
-    with connect() as conn:
-        conn.execute(
-            """INSERT INTO users
+    conn.execute(
+        """INSERT INTO users
             (id,email,display_name,auth_provider,external_id,role_hint,created_at,updated_at)
             VALUES (?,?,?,?,?,?,?,?)
             ON CONFLICT(id) DO UPDATE SET email=excluded.email,
             display_name=excluded.display_name,auth_provider=excluded.auth_provider,
             external_id=excluded.external_id,updated_at=excluded.updated_at""",
-            (user_id, email, display_name, provider, external_id, "owner", now, now),
-        )
+        (user_id, email, display_name, provider, external_id, "owner", now, now),
+    )
 
 
 def issue_real_session(
@@ -202,11 +208,13 @@ def _issue_portable_session(
     principal = me_for_user(user_id, workspace_id)
     issued_at = datetime.now(UTC)
     expires_at = issued_at + timedelta(days=7)
+    session_id = new_id("ses")
     encoded = jwt.encode(
         {
             "iss": REAL_SESSION_ISSUER,
             "aud": REAL_SESSION_ISSUER,
             "sub": user_id,
+            "jti": session_id,
             "wid": workspace_id,
             "wn": next(
                 (
@@ -234,7 +242,7 @@ def _issue_portable_session(
             (id,user_id,workspace_id,token_hash,expires_at,created_at)
             VALUES (?,?,?,?,?,?)""",
             (
-                new_id("ses"),
+                session_id,
                 user_id,
                 workspace_id,
                 _hash_token(token),
@@ -250,12 +258,11 @@ def _issue_portable_session(
 
 
 def _hydrate_portable_session(token: str) -> dict[str, Any] | None:
-    """Resolve an omr_ session on any container, rebuilding local state.
+    """Resolve an omr_ session without overriding local access decisions.
 
-    Validates the signature first; then makes the user, their workspace
-    membership, and (on the public-demo profile) the seeded scenario visible
-    to this container before answering. A tampered or expired token resolves
-    to None, exactly like an unknown session row.
+    Production uses one API instance with durable SQLite, so this DB-backed
+    revocation list is authoritative there. Independent containers can hydrate
+    on first sight, but need a shared revocation store to enforce global logout.
     """
     try:
         claims = jwt.decode(
@@ -264,67 +271,103 @@ def _hydrate_portable_session(token: str) -> dict[str, Any] | None:
             algorithms=["HS256"],
             issuer=REAL_SESSION_ISSUER,
             audience=REAL_SESSION_ISSUER,
+            options={"require": ["sub", "wid", "exp"]},
         )
     except jwt.PyJWTError:
         return None
-    user_id = str(claims.get("sub"))
-    workspace_id = claims.get("wid") or ""
-    if not user_id:
+    user_id = claims["sub"]
+    workspace_id = claims["wid"]
+    if not user_id or not isinstance(workspace_id, str) or not workspace_id:
         return None
-    _hydrate_user(
-        user_id,
-        str(claims.get("email") or ""),
-        str(claims.get("name") or ""),
-        str(claims.get("p") or "oauth"),
-        str(claims.get("e") or user_id),
-    )
-    if settings.public_demo_mode and workspace_id == PUBLIC_DEMO_WORKSPACE_ID:
-        _ensure_public_demo_membership(user_id)
-        _seed_public_demo_workspace_once(workspace_id)
-        return me_for_user(user_id, workspace_id)
-    if workspace_id:
-        # Recreate this container's copy of the workspace + membership with
-        # the role the session was issued under (never self-promoting).
-        _ensure_workspace_membership(
-            workspace_id, str(claims.get("wn") or ""), user_id, str(claims.get("r") or "member")
+    token_hash = _hash_token(token)
+    with connect() as conn:
+        # Serialize first-sight registration with logout and member removal.
+        conn.execute("BEGIN IMMEDIATE")
+        if conn.execute(
+            "SELECT 1 FROM revoked_sessions WHERE token_hash=?", (token_hash,)
+        ).fetchone():
+            return None
+        session = conn.execute(
+            "SELECT * FROM sessions WHERE token_hash=?", (token_hash,)
+        ).fetchone()
+        if session and (
+            datetime.fromisoformat(session["expires_at"]) <= datetime.now(UTC)
+            or session["user_id"] != user_id
+            or session["workspace_id"] != workspace_id
+        ):
+            return None
+        workspace = conn.execute("SELECT 1 FROM workspaces WHERE id=?", (workspace_id,)).fetchone()
+        if workspace:
+            membership = conn.execute(
+                "SELECT status FROM workspace_members WHERE workspace_id=? AND user_id=?",
+                (workspace_id, user_id),
+            ).fetchone()
+            if not membership or membership["status"] != "active":
+                return None
+        _hydrate_user(
+            conn,
+            user_id,
+            str(claims.get("email") or ""),
+            str(claims.get("name") or ""),
+            str(claims.get("p") or "oauth"),
+            str(claims.get("e") or user_id),
         )
-        return me_for_user(user_id, workspace_id)
-    # No workspace bound: fall back to any active membership on this container.
-    membership = row(
-        "SELECT workspace_id FROM workspace_members WHERE user_id=? AND status='active' ORDER BY created_at LIMIT 1",
-        (user_id,),
-    )
-    return me_for_user(user_id, membership["workspace_id"] if membership else None)
+        if not workspace:
+            _ensure_workspace_membership(
+                conn,
+                workspace_id,
+                str(claims.get("wn") or ""),
+                user_id,
+                str(claims.get("r") or "member"),
+            )
+        if not session:
+            conn.execute(
+                """INSERT INTO sessions
+                (id,user_id,workspace_id,token_hash,expires_at,created_at)
+                VALUES (?,?,?,?,?,?)""",
+                (
+                    claims.get("jti") or new_id("ses"),
+                    user_id,
+                    workspace_id,
+                    token_hash,
+                    datetime.fromtimestamp(claims["exp"], UTC).isoformat(),
+                    utcnow(),
+                ),
+            )
+    _seed_public_demo_workspace_once(workspace_id)
+    return me_for_user(user_id, workspace_id)
 
 
 def _ensure_workspace_membership(
-    workspace_id: str, workspace_name: str, user_id: str, role: str = "member"
+    conn: sqlite3.Connection,
+    workspace_id: str,
+    workspace_name: str,
+    user_id: str,
+    role: str = "member",
 ) -> None:
-    """Recreate the workspace row (stable id) and membership if this
-    container has never seen them. Idempotent; safe on every request."""
-    if not workspace_id:
-        return
+    """Bootstrap an unknown workspace only; existing rows are authoritative."""
     now = utcnow()
-    with connect() as conn:
-        conn.execute(
-            """INSERT INTO workspaces(id,name,slug,created_at,updated_at)
-            VALUES (?,?,?,?,?)
-            ON CONFLICT(id) DO UPDATE SET name=excluded.name,
-            updated_at=excluded.updated_at""",
+    created = conn.execute(
+        """INSERT INTO workspaces(id,name,slug,created_at,updated_at)
+        VALUES (?,?,?,?,?) ON CONFLICT(id) DO NOTHING""",
+        (
+            workspace_id,
+            workspace_name or "Workspace",
             (
-                workspace_id,
-                workspace_name or "Workspace",
-                slugify(workspace_name or "workspace"),
-                now,
-                now,
+                PUBLIC_DEMO_WORKSPACE_SLUG
+                if workspace_id == PUBLIC_DEMO_WORKSPACE_ID
+                else f"{slugify(workspace_name or 'workspace')}-{workspace_id}"
             ),
-        )
+            now,
+            now,
+        ),
+    )
+    if created.rowcount:
         conn.execute(
             """INSERT INTO workspace_members
             (id,workspace_id,user_id,role,status,invited_email,created_at,updated_at)
             VALUES (?,?,?,?,?,?,?,?)
-            ON CONFLICT(workspace_id,user_id) DO UPDATE SET status=excluded.status,
-            updated_at=excluded.updated_at""",
+            ON CONFLICT(workspace_id,user_id) DO NOTHING""",
             (new_id("mem"), workspace_id, user_id, role, "active", "", now, now),
         )
 
@@ -633,7 +676,15 @@ def me_from_token(token: str | None) -> dict[str, Any] | None:
     session = row("SELECT * FROM sessions WHERE token_hash=?", (_hash_token(token),))
     if not session:
         return None
+    if row("SELECT 1 FROM revoked_sessions WHERE token_hash=?", (_hash_token(token),)):
+        return None
     if session["expires_at"] < datetime.now(UTC).isoformat():
+        return None
+    if session.get("workspace_id") and not row(
+        """SELECT 1 FROM workspace_members
+        WHERE workspace_id=? AND user_id=? AND status='active'""",
+        (session["workspace_id"], session["user_id"]),
+    ):
         return None
     return me_for_user(session["user_id"], session.get("workspace_id") or None)
 
@@ -731,10 +782,55 @@ def invite_member(workspace_id: str, email: str, role: str = "member") -> dict[s
     }
 
 
+def remove_member(workspace_id: str, user_id: str, actor_id: str) -> dict[str, str]:
+    """Remove access and revoke local sessions in the same transaction."""
+    with connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        actor = conn.execute(
+            "SELECT role,status FROM workspace_members WHERE workspace_id=? AND user_id=?",
+            (workspace_id, actor_id),
+        ).fetchone()
+        if not actor or actor["status"] != "active" or actor["role"] not in {"owner", "admin"}:
+            raise PermissionError("Owner or admin session required")
+        membership = conn.execute(
+            "SELECT role,status FROM workspace_members WHERE workspace_id=? AND user_id=?",
+            (workspace_id, user_id),
+        ).fetchone()
+        if not membership:
+            raise LookupError("Member not found")
+        if membership["role"] == "owner" and membership["status"] == "active":
+            owners = conn.execute(
+                """SELECT COUNT(*) FROM workspace_members
+                WHERE workspace_id=? AND role='owner' AND status='active'""",
+                (workspace_id,),
+            ).fetchone()[0]
+            if owners <= 1:
+                raise ValueError("Cannot remove the last owner")
+        conn.execute(
+            """UPDATE workspace_members SET status='removed',updated_at=?
+            WHERE workspace_id=? AND user_id=?""",
+            (utcnow(), workspace_id, user_id),
+        )
+        # The deletion trigger preserves a tombstone for each DB/portable token.
+        # Legacy unbound sessions must also lose access to this workspace.
+        conn.execute(
+            "DELETE FROM sessions WHERE user_id=? AND (workspace_id=? OR workspace_id='')",
+            (user_id, workspace_id),
+        )
+    return {"workspace_id": workspace_id, "user_id": user_id, "status": "removed"}
+
+
 def logout(token: str | None) -> dict[str, bool]:
     if token:
+        token_hash = _hash_token(token)
         with connect() as conn:
-            conn.execute("DELETE FROM sessions WHERE token_hash=?", (_hash_token(token),))
+            conn.execute("BEGIN IMMEDIATE")
+            # Record even an unseen portable token before first-sight hydration.
+            conn.execute(
+                "INSERT OR IGNORE INTO revoked_sessions(token_hash,revoked_at) VALUES (?,?)",
+                (token_hash, utcnow()),
+            )
+            conn.execute("DELETE FROM sessions WHERE token_hash=?", (token_hash,))
     return {"logged_out": True}
 
 
