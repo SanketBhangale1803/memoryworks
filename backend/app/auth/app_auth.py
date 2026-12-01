@@ -23,6 +23,7 @@ PUBLIC_DEMO_SESSION_PREFIX = "omd_"
 PUBLIC_DEMO_SESSION_ISSUER = "orgmemory-public-demo"
 REAL_SESSION_PREFIX = "omr_"
 REAL_SESSION_ISSUER = "orgmemory-session"
+EMAIL_CODE_MAX_ATTEMPTS = 5
 PUBLIC_DEMO_IDENTITIES = {
     "google": ("google@demo.orgmemory.invalid", "Google demo user"),
     "github": ("github@demo.orgmemory.invalid", "GitHub demo user"),
@@ -567,29 +568,40 @@ def verify_email_login_code(email: str, code: str) -> dict[str, Any]:
     if not record:
         raise ValueError("The sign-in code is invalid or expired")
     now = datetime.now(UTC)
-    if datetime.fromisoformat(record["expires_at"]) < now or int(record["attempts"]) >= 5:
-        with connect() as conn:
-            conn.execute(
-                "UPDATE email_login_codes SET used_at=? WHERE id=?",
-                (now.isoformat(), record["id"]),
-            )
+
+    # Reserve one attempt before evaluating the code. The single conditional
+    # UPDATE makes the limit atomic: concurrent requests cannot all read the
+    # same attempts value and then each spend a guess against one code.
+    with connect() as conn:
+        reserved = conn.execute(
+            """UPDATE email_login_codes SET attempts=attempts+1
+            WHERE id=? AND used_at IS NULL AND attempts<? AND expires_at>?""",
+            (record["id"], EMAIL_CODE_MAX_ATTEMPTS, now.isoformat()),
+        )
+        reserved_rowcount = reserved.rowcount
+    if reserved_rowcount != 1:
+        # Expired, exhausted, or already consumed. Do not retire the row here:
+        # other requests that already reserved the last attempts may still be
+        # comparing their (possibly correct) code. The attempt counter and
+        # expiry timestamp keep every later request out on their own.
         raise ValueError("The sign-in code is invalid or expired")
+
     if not hmac.compare_digest(
         record["code_hash"],
         _hash_email_code(normalized, code),
     ):
-        with connect() as conn:
-            conn.execute(
-                "UPDATE email_login_codes SET attempts=attempts+1 WHERE id=?",
-                (record["id"],),
-            )
         raise ValueError("The sign-in code is invalid or expired")
 
+    # Consume atomically so two concurrent correct guesses cannot both sign in.
     with connect() as conn:
-        conn.execute(
-            "UPDATE email_login_codes SET used_at=? WHERE id=?",
+        consumed = conn.execute(
+            "UPDATE email_login_codes SET used_at=? WHERE id=? AND used_at IS NULL",
             (now.isoformat(), record["id"]),
         )
+        consumed_rowcount = consumed.rowcount
+    if consumed_rowcount != 1:
+        raise ValueError("The sign-in code is invalid or expired")
+
     local_part, _, domain = normalized.partition("@")
     display_name = local_part.replace(".", " ").replace("_", " ").title() or normalized
     workspace_name = f"{domain or 'Company'} workspace"

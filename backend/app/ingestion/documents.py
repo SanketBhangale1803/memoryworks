@@ -31,9 +31,20 @@ from xml.etree import ElementTree
 # exhaust worker memory or dominate the chunk/embedding pipeline.
 MAX_SOURCE_BYTES = 100 * 1024 * 1024
 MAX_ZIP_ENTRY_BYTES = 64 * 1024 * 1024
+# One upload may contain many entries. The per-entry cap alone is not enough:
+# hundreds of 60MB slides still exhaust memory, so every entry read for one
+# document shares this cumulative decompressed budget.
+MAX_TOTAL_UNCOMPRESSED_BYTES = 256 * 1024 * 1024
+# A small archive that expands into an enormous entry is a decompression bomb.
+# Legitimate Office XML never approaches this ratio.
+MAX_COMPRESSION_RATIO = 100
+MAX_COMPRESSION_RATIO_MIN_BYTES = 10 * 1024 * 1024
 MAX_EXTRACTED_CHARS = 5_000_000
 MAX_SHEET_ROWS = 50_000
 MAX_SHEET_COLS = 256
+MAX_PPTX_SLIDES = 500
+MAX_XLSX_SHEETS = 200
+_ZIP_READ_CHUNK_BYTES = 1024 * 1024
 
 TEXT_SUFFIXES = {
     ".md",
@@ -154,14 +165,79 @@ def _decode_text(data: bytes) -> str:
     return data.decode("utf-8", errors="replace")
 
 
-def _zip_read(zip_file: zipfile.ZipFile, name: str) -> bytes:
-    with zip_file.open(name) as handle:
-        return handle.read(MAX_ZIP_ENTRY_BYTES)
+class _ZipReader:
+    """Read zip entries under one shared per-document decompression budget.
+
+    ``ZipInfo.file_size`` is attacker-controlled metadata, so it is only a fast
+    rejection check: every entry is also counted while it is actually read.
+    """
+
+    def __init__(self, archive: zipfile.ZipFile) -> None:
+        self._archive = archive
+        self.total_read = 0
+
+    def namelist(self) -> list[str]:
+        return self._archive.namelist()
+
+    def has(self, name: str) -> bool:
+        try:
+            return name in self._archive.namelist()
+        except zipfile.BadZipFile:
+            return False
+
+    def read(self, name: str) -> bytes:
+        info = self._archive.getinfo(name)
+        declared = max(int(info.file_size), 0)
+        if declared > MAX_ZIP_ENTRY_BYTES:
+            raise UnsupportedDocumentError(
+                "The document contains an entry larger than the 64MB decompression limit"
+            )
+        compressed = max(int(info.compress_size), 1)
+        if (
+            declared > MAX_COMPRESSION_RATIO_MIN_BYTES
+            and declared / compressed > MAX_COMPRESSION_RATIO
+        ):
+            raise UnsupportedDocumentError(
+                "The document contains an entry with an unsafe compression ratio "
+                "(possible decompression bomb)"
+            )
+        if self.total_read + declared > MAX_TOTAL_UNCOMPRESSED_BYTES:
+            raise UnsupportedDocumentError(
+                "The document's decompressed content exceeds the 256MB limit"
+            )
+
+        chunks: list[bytes] = []
+        entry_read = 0
+        with self._archive.open(info) as handle:
+            while True:
+                chunk = handle.read(_ZIP_READ_CHUNK_BYTES)
+                if not chunk:
+                    break
+                entry_read += len(chunk)
+                self.total_read += len(chunk)
+                if entry_read > MAX_ZIP_ENTRY_BYTES:
+                    raise UnsupportedDocumentError(
+                        "The document contains an entry larger than the 64MB " "decompression limit"
+                    )
+                if (
+                    entry_read > MAX_COMPRESSION_RATIO_MIN_BYTES
+                    and entry_read / compressed > MAX_COMPRESSION_RATIO
+                ):
+                    raise UnsupportedDocumentError(
+                        "The document contains an entry with an unsafe compression ratio "
+                        "(possible decompression bomb)"
+                    )
+                if self.total_read > MAX_TOTAL_UNCOMPRESSED_BYTES:
+                    raise UnsupportedDocumentError(
+                        "The document's decompressed content exceeds the 256MB limit"
+                    )
+                chunks.append(chunk)
+        return b"".join(chunks)
 
 
-def _core_title(zip_file: zipfile.ZipFile) -> str:
+def _core_title(archive: _ZipReader) -> str:
     try:
-        root = ElementTree.fromstring(_zip_read(zip_file, "docProps/core.xml"))
+        root = ElementTree.fromstring(archive.read("docProps/core.xml"))
     except (KeyError, ElementTree.ParseError):
         return ""
     for child in root:
@@ -170,9 +246,9 @@ def _core_title(zip_file: zipfile.ZipFile) -> str:
     return ""
 
 
-def _office_kind(zip_file: zipfile.ZipFile) -> str:
+def _office_kind(archive: _ZipReader) -> str:
     try:
-        content_types = _zip_read(zip_file, "[Content_Types].xml").decode("utf-8", "replace")
+        content_types = archive.read("[Content_Types].xml").decode("utf-8", "replace")
     except (KeyError, ElementTree.ParseError, UnicodeDecodeError):
         content_types = ""
     if "word/" in content_types:
@@ -181,16 +257,9 @@ def _office_kind(zip_file: zipfile.ZipFile) -> str:
         return "pptx"
     if "xl/" in content_types:
         return "xlsx"
-    if "opendocument" in content_types or _zip_namelist_has(zip_file, "content.xml"):
+    if "opendocument" in content_types or archive.has("content.xml"):
         return "odt"
     return ""
-
-
-def _zip_namelist_has(zip_file: zipfile.ZipFile, name: str) -> bool:
-    try:
-        return name in zip_file.namelist()
-    except zipfile.BadZipFile:
-        return False
 
 
 # ---------------------------------------------------------------------------
@@ -198,8 +267,8 @@ def _zip_namelist_has(zip_file: zipfile.ZipFile, name: str) -> bool:
 # ---------------------------------------------------------------------------
 
 
-def _docx_text(zip_file: zipfile.ZipFile) -> tuple[str, dict[str, Any]]:
-    root = ElementTree.fromstring(_zip_read(zip_file, "word/document.xml"))
+def _docx_text(archive: _ZipReader) -> tuple[str, dict[str, Any]]:
+    root = ElementTree.fromstring(archive.read("word/document.xml"))
     body = root.find(f"{_W_NS}body")
     lines: list[str] = []
     warnings: list[str] = []
@@ -244,30 +313,43 @@ def _docx_text(zip_file: zipfile.ZipFile) -> tuple[str, dict[str, Any]]:
 
     if body is None:
         raise UnsupportedDocumentError("The .docx file has no document body")
+    char_total = 0
     for element in body:
+        before = len(lines)
         emit_block(element)
+        char_total += sum(len(line) for line in lines[before:])
+        if char_total >= MAX_EXTRACTED_CHARS:
+            break
     metadata: dict[str, Any] = {"paragraphs": len(lines)}
-    title = _core_title(zip_file)
+    title = _core_title(archive)
     if not lines:
         warnings.append("The document contained no extractable text")
+    if char_total >= MAX_EXTRACTED_CHARS:
+        warnings.append("Document text truncated at the extraction limit")
     return _clip("\n".join(lines).strip()), {"title": title, "warnings": warnings, **metadata}
 
 
-def _pptx_text(zip_file: zipfile.ZipFile) -> tuple[str, dict[str, Any]]:
+def _pptx_text(archive: _ZipReader) -> tuple[str, dict[str, Any]]:
     def slide_number(name: str) -> int:
         match = re.search(r"slide(\d+)\.xml$", name)
         return int(match.group(1)) if match else 0
 
     slides = sorted(
-        (name for name in zip_file.namelist() if re.fullmatch(r"ppt/slides/slide\d+\.xml", name)),
+        (name for name in archive.namelist() if re.fullmatch(r"ppt/slides/slide\d+\.xml", name)),
         key=slide_number,
     )
     if not slides:
         raise UnsupportedDocumentError("The .pptx file contains no slides")
+    warnings: list[str] = []
+    if len(slides) > MAX_PPTX_SLIDES:
+        slides = slides[:MAX_PPTX_SLIDES]
+        warnings.append(f"Only the first {MAX_PPTX_SLIDES} slides were extracted")
     lines: list[str] = []
+    char_total = 0
     for name in slides:
+        before = len(lines)
         number = slide_number(name)
-        root = ElementTree.fromstring(_zip_read(zip_file, name))
+        root = ElementTree.fromstring(archive.read(name))
         paragraphs = [
             "".join(node.text or "" for node in paragraph.iter(f"{_A_NS}t")).strip()
             for paragraph in root.iter(f"{_A_NS}p")
@@ -278,8 +360,8 @@ def _pptx_text(zip_file: zipfile.ZipFile) -> tuple[str, dict[str, Any]]:
             lines.append(f"**{paragraphs[0]}**")
             lines.extend(paragraphs[1:])
         notes_name = f"ppt/notesSlides/notesSlide{number}.xml"
-        if _zip_namelist_has(zip_file, notes_name):
-            notes_root = ElementTree.fromstring(_zip_read(zip_file, notes_name))
+        if archive.has(notes_name):
+            notes_root = ElementTree.fromstring(archive.read(notes_name))
             notes = [
                 "".join(node.text or "" for node in paragraph.iter(f"{_A_NS}t")).strip()
                 for paragraph in notes_root.iter(f"{_A_NS}p")
@@ -288,11 +370,18 @@ def _pptx_text(zip_file: zipfile.ZipFile) -> tuple[str, dict[str, Any]]:
             if notes:
                 lines.append("Speaker notes: " + " ".join(notes))
         lines.append("")
-    title = _core_title(zip_file)
-    return _clip("\n".join(lines).strip()), {
+        char_total += sum(len(line) for line in lines[before:])
+        if char_total >= MAX_EXTRACTED_CHARS:
+            warnings.append("Slide text truncated at the extraction limit")
+            break
+    title = _core_title(archive)
+    metadata: dict[str, Any] = {
         "title": title,
         "slide_count": len(slides),
     }
+    if warnings:
+        metadata["warnings"] = warnings
+    return _clip("\n".join(lines).strip()), metadata
 
 
 def _column_index(reference: str) -> int:
@@ -305,19 +394,17 @@ def _column_index(reference: str) -> int:
     return index
 
 
-def _xlsx_text(zip_file: zipfile.ZipFile) -> tuple[str, dict[str, Any]]:
+def _xlsx_text(archive: _ZipReader) -> tuple[str, dict[str, Any]]:
     shared: list[str] = []
-    if _zip_namelist_has(zip_file, "xl/sharedStrings.xml"):
-        shared_root = ElementTree.fromstring(_zip_read(zip_file, "xl/sharedStrings.xml"))
+    if archive.has("xl/sharedStrings.xml"):
+        shared_root = ElementTree.fromstring(archive.read("xl/sharedStrings.xml"))
         for item in shared_root:
             shared.append("".join(node.text or "" for node in item.iter(f"{_S_NS}t")))
     sheet_names: list[str] = []
     sheet_targets: list[str] = []
-    if _zip_namelist_has(zip_file, "xl/workbook.xml") and _zip_namelist_has(
-        zip_file, "xl/_rels/workbook.xml.rels"
-    ):
-        workbook = ElementTree.fromstring(_zip_read(zip_file, "xl/workbook.xml"))
-        rels = ElementTree.fromstring(_zip_read(zip_file, "xl/_rels/workbook.xml.rels"))
+    if archive.has("xl/workbook.xml") and archive.has("xl/_rels/workbook.xml.rels"):
+        workbook = ElementTree.fromstring(archive.read("xl/workbook.xml"))
+        rels = ElementTree.fromstring(archive.read("xl/_rels/workbook.xml.rels"))
         rel_targets = {rel.get("Id", ""): rel.get("Target", "") for rel in rels}
         rel_ns = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}id"
         for sheet in workbook.iter(f"{_S_NS}sheet"):
@@ -329,17 +416,23 @@ def _xlsx_text(zip_file: zipfile.ZipFile) -> tuple[str, dict[str, Any]]:
     if not sheet_targets:
         sheet_targets = sorted(
             name
-            for name in zip_file.namelist()
+            for name in archive.namelist()
             if re.fullmatch(r"xl/worksheets/sheet\d+\.xml", name)
         )
         sheet_names = [f"Sheet {index + 1}" for index in range(len(sheet_targets))]
     if not sheet_targets:
         raise UnsupportedDocumentError("The .xlsx file contains no worksheets")
+    warnings: list[str] = []
+    if len(sheet_targets) > MAX_XLSX_SHEETS:
+        sheet_targets = sheet_targets[:MAX_XLSX_SHEETS]
+        warnings.append(f"Only the first {MAX_XLSX_SHEETS} worksheets were extracted")
     lines: list[str] = []
     total_rows = 0
+    char_total = 0
     for position, target in enumerate(sheet_targets):
+        before = len(lines)
         try:
-            sheet_root = ElementTree.fromstring(_zip_read(zip_file, target))
+            sheet_root = ElementTree.fromstring(archive.read(target))
         except (KeyError, ElementTree.ParseError):
             continue
         lines.append(
@@ -377,12 +470,19 @@ def _xlsx_text(zip_file: zipfile.ZipFile) -> tuple[str, dict[str, Any]]:
                 lines.append(" | ".join(values.get(column, "") for column in range(1, width + 1)))
         lines.append("")
         total_rows += row_count
-    title = _core_title(zip_file)
-    return _clip("\n".join(lines).strip()), {
+        char_total += sum(len(line) for line in lines[before:])
+        if char_total >= MAX_EXTRACTED_CHARS:
+            warnings.append("Spreadsheet text truncated at the extraction limit")
+            break
+    title = _core_title(archive)
+    metadata: dict[str, Any] = {
         "title": title,
         "sheet_count": len(sheet_targets),
         "row_count": total_rows,
     }
+    if warnings:
+        metadata["warnings"] = warnings
+    return _clip("\n".join(lines).strip()), metadata
 
 
 # ---------------------------------------------------------------------------
@@ -390,10 +490,12 @@ def _xlsx_text(zip_file: zipfile.ZipFile) -> tuple[str, dict[str, Any]]:
 # ---------------------------------------------------------------------------
 
 
-def _odt_text(zip_file: zipfile.ZipFile) -> tuple[str, dict[str, Any]]:
-    root = ElementTree.fromstring(_zip_read(zip_file, "content.xml"))
+def _odt_text(archive: _ZipReader) -> tuple[str, dict[str, Any]]:
+    root = ElementTree.fromstring(archive.read("content.xml"))
     lines: list[str] = []
+    char_total = 0
     for node in root.iter():
+        before = len(lines)
         if node.tag == f"{{{_TEXT_DOC}}}h":
             text = "".join(node.itertext()).strip()
             if text:
@@ -403,11 +505,14 @@ def _odt_text(zip_file: zipfile.ZipFile) -> tuple[str, dict[str, Any]]:
             text = "".join(node.itertext()).strip()
             if text:
                 lines.append(text)
+        char_total += sum(len(line) for line in lines[before:])
+        if char_total >= MAX_EXTRACTED_CHARS:
+            break
     if not lines:
         raise UnsupportedDocumentError("The .odt file contained no extractable text")
     title = ""
     try:
-        meta_root = ElementTree.fromstring(_zip_read(zip_file, "meta.xml"))
+        meta_root = ElementTree.fromstring(archive.read("meta.xml"))
         for child in meta_root.iter(f"{_DC}title"):
             title = (child.text or "").strip()[:300]
     except (KeyError, ElementTree.ParseError):
@@ -700,7 +805,7 @@ def _sniff_format(filename: str, data: bytes) -> str:
     if data.startswith(b"PK\x03\x04"):
         try:
             with zipfile.ZipFile(io.BytesIO(data)) as zip_file:
-                return _office_kind(zip_file) or "zip"
+                return _office_kind(_ZipReader(zip_file)) or "zip"
         except zipfile.BadZipFile:
             return "zip"
     head = data[:4096].lstrip().lower()
@@ -724,14 +829,15 @@ def extract_document(filename: str, data: bytes) -> ExtractedDocument:
     if fmt in {"docx", "xlsx", "pptx", "odt"}:
         try:
             with zipfile.ZipFile(io.BytesIO(data)) as zip_file:
+                archive = _ZipReader(zip_file)
                 if fmt == "docx":
-                    text, extra = _docx_text(zip_file)
+                    text, extra = _docx_text(archive)
                 elif fmt == "pptx":
-                    text, extra = _pptx_text(zip_file)
+                    text, extra = _pptx_text(archive)
                 elif fmt == "xlsx":
-                    text, extra = _xlsx_text(zip_file)
+                    text, extra = _xlsx_text(archive)
                 else:
-                    text, extra = _odt_text(zip_file)
+                    text, extra = _odt_text(archive)
         except (zipfile.BadZipFile, ElementTree.ParseError) as exc:
             raise UnsupportedDocumentError(f"The {fmt} file is corrupt: {exc}") from exc
         title = extra.pop("title", "")

@@ -91,6 +91,7 @@ from app.hcag_adapter import HCAGAdapter
 from app.importers import NotConnectedError, get_importer, importer_statuses
 from app.ingestion.chat_import import DRIVE_KINDS, ImportIntent, parse_import
 from app.ingestion.documents import (
+    MAX_SOURCE_BYTES,
     SUPPORTED_UPLOAD_SUFFIXES,
     UnsupportedDocumentError,
     extract_document,
@@ -1882,9 +1883,16 @@ async def ingest_file(
             "Unsupported file type. Supported: PDF, DOCX, XLSX, PPTX, ODT, RTF, HTML, "
             "EML, CSV, JSON, YAML, Markdown, and source files.",
         )
-    data = await file.read()
+    data = bytearray()
+    while True:
+        chunk = await file.read(1024 * 1024)
+        if not chunk:
+            break
+        data.extend(chunk)
+        if len(data) > MAX_SOURCE_BYTES:
+            raise HTTPException(413, "File exceeds the 100MB ingest limit")
     try:
-        document = extract_document(filename, data)
+        document = extract_document(filename, bytes(data))
     except UnsupportedDocumentError as exc:
         raise HTTPException(415, str(exc)) from exc
     scoped_team_ids = _validate_team_scope(
