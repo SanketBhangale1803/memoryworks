@@ -13,7 +13,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.api import routes as api_routes
-from app.auth.app_auth import create_dev_session
+from app.auth.app_auth import create_dev_session, create_workspace
 from app.auth.vault import OAuthTokenVault
 from app.connectors.github import client as github_client
 from app.connectors.github.client import GitHubConnector
@@ -444,31 +444,157 @@ def test_webhook_project_fanout_is_workspace_bound(
     )
 
 
-def test_legacy_operational_ambiguous_workspace_is_409(graph, engine, webhook_secret, monkeypatch):
+@pytest.mark.parametrize(
+    "event_type", ["check_run", "workflow_run", "deployment_status", "pull_request_review"]
+)
+def test_legacy_operational_fans_out_to_each_delegated_workspace(
+    graph, engine, webhook_secret, monkeypatch, event_type
+):
     _guard_operational_path(monkeypatch)
-    first = create_dev_session("ambig-one@example.com", "First Owner")
-    first_workspace = first["user"]["active_workspace_id"]
-    _bind_project(first_workspace)
-    second = create_dev_session("ambig-two@example.com", "Second Owner")
-    from app.auth.app_auth import create_workspace
-
-    second_workspace = create_workspace("Second workspace", second["token"])["id"]
-    _bind_project(second_workspace)
-    client = TestClient(app)
-    payload = {
-        "repository": dict(REPO),
-        "check_run": {"id": 9001},
-    }
-    response = _post_webhook(client, "/api/webhooks/github", "check_run", payload)
-    assert response.status_code == 409
-
-    missing = _post_webhook(
-        client,
-        "/api/webhooks/github",
-        "check_run",
-        {"repository": {"id": 9, "full_name": "nobody/here"}, "check_run": {"id": 1}},
+    first, first_workspace, _, first_project = _workspace("fanout-first@example.com")
+    second_workspace = create_workspace("Second workspace", first["token"])["id"]
+    second_project = _bind_project(second_workspace)
+    OAuthTokenVault(second_workspace, first["user"]["id"]).save(
+        "github", "42", "octo", "second-token"
     )
-    assert missing.status_code == 404
+    client = TestClient(app)
+    response = _post_webhook(client, "/api/webhooks/github", event_type, {"repository": dict(REPO)})
+    assert response.status_code == 202
+    assert response.json()["accepted"] is True
+    assert {
+        (job["workspace_id"], job["project_id"])
+        for job in engine.list(first_workspace) + engine.list(second_workspace)
+    } == {
+        (first_workspace, first_project),
+        (second_workspace, second_project),
+    }
+    replay = _post_webhook(client, "/api/webhooks/github", event_type, {"repository": dict(REPO)})
+    assert replay.status_code == 202
+    assert replay.json()["accepted"] is False
+    assert replay.json()["replayed"] is True
+    assert len(engine.list(first_workspace)) == len(engine.list(second_workspace)) == 1
+
+
+@pytest.mark.parametrize(
+    "event_type", ["push", "check_run", "workflow_run", "deployment_status", "pull_request_review"]
+)
+def test_legacy_unconnected_repository_is_a_signed_noop(
+    graph, engine, webhook_secret, monkeypatch, event_type
+):
+    _guard_operational_path(monkeypatch)
+    client = TestClient(app)
+    payload = {"repository": dict(REPO)}
+    forged = _post_webhook(
+        client, "/api/webhooks/github", event_type, payload, secret="wrong-secret"
+    )
+    assert forged.status_code == 401
+    response = _post_webhook(client, "/api/webhooks/github", event_type, payload)
+    assert response.status_code == 202
+    assert response.json()["accepted"] is False
+    assert response.json()["replayed"] is False
+    for table in (
+        "connector_sync_jobs",
+        "connector_webhook_deliveries",
+        "semantic_change_events",
+        "background_jobs",
+        "outcome_events",
+    ):
+        assert rows(f"SELECT * FROM {table}") == []
+
+
+@pytest.mark.parametrize("delegated_first", [True, False])
+@pytest.mark.parametrize("enqueue_fails", [False, True])
+def test_legacy_workflow_handles_granted_and_ungranted_workspaces_independently(
+    graph, engine, fake_github, webhook_secret, monkeypatch, delegated_first, enqueue_fails
+):
+    from app.outcomes import record_context
+
+    monkeypatch.setattr(settings, "background_work_enabled", True)
+    owner = create_dev_session("mixed-fanout@example.com", "Mixed Owner")
+    workspaces = [create_workspace(f"Mixed {index}", owner["token"])["id"] for index in range(2)]
+    projects = [_bind_project(workspace_id) for workspace_id in workspaces]
+    delegated = 0 if delegated_first else 1
+    unsigned_api = 1 - delegated
+    OAuthTokenVault(workspaces[delegated], owner["user"]["id"]).save(
+        "github", "42", "octo", "delegated-token"
+    )
+    sha = "a" * 40
+    briefings = [
+        record_context(
+            workspace_id=workspace_id,
+            project_id=project_id,
+            query="Ship the API change",
+            result={"answer_scope": "briefing"},
+            surface="github_check",
+            github_repository="acme/api",
+            github_sha=sha,
+        )
+        for workspace_id, project_id in zip(workspaces, projects, strict=True)
+    ]
+    assert all(briefings)
+    foreign = create_workspace("Unconnected", owner["token"])["id"]
+    record_context(
+        workspace_id=foreign,
+        project_id=projects[unsigned_api],
+        query="Unrelated workspace",
+        result={"answer_scope": "briefing"},
+        surface="github_check",
+        github_repository="acme/api",
+        github_sha=sha,
+    )
+    workflow = _workflow(
+        101, 1, "success", sha, (datetime.now(UTC) + timedelta(seconds=1)).isoformat()
+    )
+    _serve_snapshot(fake_github, default_sha=sha, workflows=[workflow])
+    fake_github.add("GET", "/repos/acme/api/actions/runs/101", workflow)
+    original_enqueue = engine.enqueue
+    if enqueue_fails:
+
+        def _fail_enqueue(*args, **kwargs):
+            raise ValueError("Fixture enqueue failure")
+
+        monkeypatch.setattr(engine, "enqueue", _fail_enqueue)
+
+    def _no_ingestion(*args, **kwargs):
+        raise AssertionError("operational events must not ingest or interpret changes")
+
+    monkeypatch.setattr(api_routes.change_intelligence, "process", _no_ingestion)
+    monkeypatch.setattr(api_routes, "RepositoryIngestor", _no_ingestion)
+    client = TestClient(app)
+    payload = {"repository": dict(REPO), "action": "completed", "workflow_run": workflow}
+    response = _post_webhook(client, "/api/webhooks/github", "workflow_run", payload)
+    assert response.status_code == (400 if enqueue_fails else 202)
+    immediate = rows("SELECT * FROM outcome_events")
+    assert len(immediate) == 1
+    assert immediate[0]["workspace_id"] == workspaces[unsigned_api]
+    assert immediate[0]["project_id"] == projects[unsigned_api]
+    assert immediate[0]["context_event_id"] == briefings[unsigned_api]
+    assert engine.list(workspaces[unsigned_api]) == []
+    if enqueue_fails:
+        monkeypatch.setattr(engine, "enqueue", original_enqueue)
+        retry = _post_webhook(client, "/api/webhooks/github", "workflow_run", payload)
+        assert retry.status_code == 202
+    jobs = engine.list(workspaces[delegated])
+    assert len(jobs) == 1
+    assert jobs[0]["project_id"] == projects[delegated]
+    _drain(engine, workspaces[delegated])
+    redelivery = _post_webhook(client, "/api/webhooks/github", "workflow_run", payload)
+    assert redelivery.status_code == 202
+    assert redelivery.json()["accepted"] is False
+    assert redelivery.json()["replayed"] is True
+    outcomes = rows("SELECT * FROM outcome_events")
+    assert {
+        (item["workspace_id"], item["project_id"], item["context_event_id"], item["outcome"])
+        for item in outcomes
+    } == {
+        (workspace_id, project_id, briefing, "succeeded")
+        for workspace_id, project_id, briefing in zip(workspaces, projects, briefings, strict=True)
+    }
+    assert len(outcomes) == len(rows("SELECT * FROM action_events")) == 2
+    assert len(engine.list(workspaces[delegated])) == 1
+    assert rows("SELECT workspace_id FROM connector_webhook_deliveries") == [
+        {"workspace_id": workspaces[delegated]}
+    ]
 
 
 def test_bad_signature_and_changed_payload_replay_fail(graph, engine, webhook_secret, monkeypatch):
@@ -772,3 +898,49 @@ def test_legacy_push_keeps_change_response(graph, engine, webhook_secret, monkey
     assert not [
         job for job in engine.list(workspace_id) if job["cursor"].get("signals_only") is True
     ]
+
+
+def test_legacy_workflow_closes_each_workspace_when_a_project_is_shared(
+    graph, engine, webhook_secret, monkeypatch
+):
+    from app.outcomes import record_context
+
+    monkeypatch.setattr(settings, "background_work_enabled", True)
+    owner = create_dev_session("shared-project@example.com", "Shared Owner")
+    workspaces = [create_workspace(f"Shared {index}", owner["token"])["id"] for index in range(3)]
+    project = _bind_project(workspaces[0])
+    with connect() as conn:
+        conn.executemany(
+            "INSERT INTO workspace_projects VALUES (?,?)",
+            [(wid, project) for wid in workspaces[1:]],
+        )
+    sha = "a" * 40
+    briefings = [
+        record_context(
+            workspace_id=wid,
+            project_id=project,
+            query="Ship shared API",
+            result={"answer_scope": "briefing"},
+            surface="github_check",
+            github_repository="acme/api",
+            github_sha=sha,
+        )
+        for wid in workspaces
+    ]
+    assert all(briefings)
+    workflow = _workflow(
+        101, 1, "success", sha, (datetime.now(UTC) + timedelta(seconds=1)).isoformat()
+    )
+    client = TestClient(app)
+    payload = {"repository": dict(REPO), "action": "completed", "workflow_run": workflow}
+    response = _post_webhook(client, "/api/webhooks/github", "workflow_run", payload)
+    assert response.status_code == 202
+    replay = _post_webhook(client, "/api/webhooks/github", "workflow_run", payload)
+    assert replay.status_code == 202
+    assert replay.json()["replayed"] is True
+    outcomes = rows("SELECT * FROM outcome_events")
+    assert {(item["workspace_id"], item["context_event_id"]) for item in outcomes} == set(
+        zip(workspaces, briefings, strict=True)
+    )
+    assert len(outcomes) == 3
+    assert rows("SELECT * FROM connector_sync_jobs") == []

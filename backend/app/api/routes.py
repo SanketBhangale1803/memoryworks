@@ -26,7 +26,7 @@ from fastapi import (
     Response,
     UploadFile,
 )
-from fastapi.responses import RedirectResponse, StreamingResponse
+from fastapi.responses import JSONResponse, RedirectResponse, StreamingResponse
 
 from app import jobs as background_jobs
 from app.approvals import ApprovalService
@@ -1136,23 +1136,6 @@ def _normalize_repo_slug(value: str) -> str:
     return github_repository_slug(value)
 
 
-def _github_webhook_project(repository: str, workspace_id: str = "") -> dict:
-    projects = [
-        project
-        for project in _github_webhook_projects(repository)
-        if not workspace_id or project.get("workspace_id") == workspace_id
-    ]
-    if not projects:
-        raise HTTPException(404, "No MemoryWorks project is connected to this GitHub repository")
-    if len({project.get("workspace_id") for project in projects}) > 1:
-        raise HTTPException(
-            409,
-            "This GitHub repository is connected in multiple workspaces; "
-            "deliver the webhook to the workspace-bound URL instead",
-        )
-    return sorted(projects, key=lambda project: project["id"])[0]
-
-
 def _process_github_webhook_event(
     event_id: str, payload: dict, workspace_id: str, pr_hint: int | None = None
 ) -> None:
@@ -1352,44 +1335,61 @@ async def github_change_webhook(
     except json.JSONDecodeError as exc:
         raise HTTPException(400, "GitHub webhook body is not valid JSON") from exc
     repository = str((payload.get("repository") or {}).get("full_name") or "")
-    if x_github_event in OPERATIONAL_WEBHOOK_EVENTS:
-        project = _github_webhook_project(repository)
-        workspace_id = str(project.get("workspace_id") or "")
-        # Keep the existing signed webhook outcome path for installations
-        # without delegated API access. Connected installations reconcile
-        # authoritative provider state through the existing sync worker.
-        grant = (
-            row(
-                """SELECT 1 FROM oauth_token_grants WHERE workspace_id=?
-                       AND provider='github' AND status='connected'""",
-                (workspace_id,),
-            )
-            or row(
-                """SELECT 1 FROM workspace_connector_accounts WHERE workspace_id=?
-               AND provider='github' AND status='connected'""",
-                (workspace_id,),
-            )
-        )
-        if grant:
-            try:
-                return connector_sync.receive_webhook(
-                    "github",
-                    workspace_id,
-                    WebhookRequest(
-                        headers={key.casefold(): value for key, value in request.headers.items()},
-                        body=body,
-                    ),
-                )
-            except KeyError as exc:
-                raise HTTPException(404, str(exc)) from exc
-            except ValueError as exc:
-                message = str(exc)
-                status = 401 if "signature" in message.casefold() else 400
-                raise HTTPException(status, message) from exc
     projects = _github_webhook_projects(repository)
-    if not projects:
-        raise HTTPException(404, "No MemoryWorks project is connected to this GitHub repository")
     delivery_id = x_github_delivery or hashlib.sha256(body).hexdigest()
+    if not projects:
+        # GitHub Apps can deliver events for repositories not connected here.
+        # A verified delivery with no destination is a successful no-op.
+        return {
+            "accepted": False,
+            "replayed": False,
+            "delivery_id": delivery_id,
+            "records_applied": 0,
+            "projects_refreshed": 0,
+        }
+    operational = x_github_event in OPERATIONAL_WEBHOOK_EVENTS
+    delegated_workspaces: set[str] = set()
+    receipts: list[dict] = []
+    errors: list[Exception] = []
+    if operational:
+        for workspace_id in sorted(
+            {str(project.get("workspace_id") or "") for project in projects} - {""}
+        ):
+            grant = (
+                row(
+                    """SELECT 1 FROM oauth_token_grants WHERE workspace_id=?
+                   AND provider='github' AND status='connected' AND user_id!=''""",
+                    (workspace_id,),
+                )
+                or row(
+                    """SELECT 1 FROM workspace_connector_accounts WHERE workspace_id=?
+                   AND provider='github' AND status='connected' AND user_id!=''""",
+                    (workspace_id,),
+                )
+            )
+            if not grant:
+                continue
+            # A workspace with delegated access must use verified polling;
+            # its enqueue failure must not switch it to the signed-only path.
+            delegated_workspaces.add(workspace_id)
+            try:
+                receipts.append(
+                    connector_sync.receive_webhook(
+                        "github",
+                        workspace_id,
+                        WebhookRequest(
+                            headers={
+                                key.casefold(): value for key, value in request.headers.items()
+                            },
+                            body=body,
+                        ),
+                    )
+                )
+            except Exception as exc:
+                # Continue every other workspace, including signed-only
+                # destinations. Returning the failure afterwards lets GitHub
+                # retry; each successful destination already has replay keys.
+                errors.append(exc)
     pull_request = payload.get("pull_request") or {}
     commit_sha = str(((pull_request.get("head") or {}).get("sha")) or payload.get("after") or "")
     source_url = str(
@@ -1405,9 +1405,17 @@ async def github_change_webhook(
             pr_hint = number
     events: list[tuple[dict, bool]] = []
     for index, project in enumerate(projects):
-        # Deliveries are deduplicated by id; the first project keeps GitHub's
-        # own id so replays of earlier deliveries are still recognised.
-        project_delivery_id = delivery_id if index == 0 else f"{delivery_id}:{project['id']}"
+        workspace_id = str(project.get("workspace_id") or "")
+        if operational and (not workspace_id or workspace_id in delegated_workspaces):
+            continue
+        # Operational receipts belong to an explicit workspace/project pair,
+        # including when a project is linked into more than one workspace.
+        # Preserve the existing push/change delivery IDs for older replays.
+        project_delivery_id = (
+            f"{delivery_id}:{workspace_id}:{project['id']}"
+            if operational
+            else delivery_id if index == 0 else f"{delivery_id}:{project['id']}"
+        )
         event, created = change_intelligence.observe(
             project["id"],
             project_delivery_id,
@@ -1429,11 +1437,32 @@ async def github_change_webhook(
                 },
                 background_tasks=background_tasks,
             )
-    event, created = events[0]
+    if errors:
+        error = errors[0]
+        message = "GitHub webhook reconciliation failed"
+        status = 500
+        if isinstance(error, KeyError):
+            status, message = 404, str(error)
+        elif isinstance(error, ValueError):
+            message = str(error)
+            status = 401 if "signature" in message.casefold() else 400
+        # Raising HTTPException would discard response background tasks and
+        # delay other workspaces' signed observations. Keep those tasks even
+        # when one destination asks GitHub to retry the delivery.
+        return JSONResponse(
+            status_code=status, content={"detail": message}, background=background_tasks
+        )
+    if not events and len(receipts) == 1:
+        return receipts[0]
+    accepted = any(created for _, created in events) or any(
+        receipt.get("accepted") for receipt in receipts
+    )
     return {
-        **event,
-        "accepted": created,
-        "replayed": not created,
+        **(events[0][0] if events else {}),
+        "delivery_id": delivery_id,
+        "accepted": accepted,
+        "replayed": bool(events or receipts) and not accepted,
+        "records_applied": sum(receipt.get("records_applied", 0) for receipt in receipts),
         "projects_refreshed": sum(1 for _, was_created in events if was_created),
     }
 
@@ -4804,13 +4833,17 @@ def _github_webhook_job(payload: dict[str, Any]) -> None:
     event_type = event["event_type"].removeprefix("github_")
     records = normalize_webhook(event_type, payload["payload"])
     if records:
-        # The legacy endpoint has no workspace in its URL. A repository
-        # linked more than once cannot identify an authoritative destination.
-        projects = _github_webhook_projects(event["repository"])
-        if (
-            len(projects) == 1
-            and projects[0]["id"] == event["project_id"]
-            and projects[0].get("workspace_id") == payload["workspace_id"]
+        # The queued destination is explicit. Revalidate this workspace's
+        # project/repository binding without borrowing another workspace's
+        # matching project or treating multiple connections as ambiguous.
+        project = row(
+            """SELECT p.repository FROM projects p
+               JOIN workspace_projects wp ON wp.project_id=p.id
+               WHERE p.id=? AND wp.workspace_id=?""",
+            (event["project_id"], payload["workspace_id"]),
+        )
+        if project and _normalize_repo_slug(project["repository"]) == _normalize_repo_slug(
+            event["repository"]
         ):
             for record in records:
                 record_github_outcome(
@@ -4819,7 +4852,7 @@ def _github_webhook_job(payload: dict[str, Any]) -> None:
                     project_id=event["project_id"],
                 )
         else:
-            logger.info("Skipped GitHub outcome match because the project binding was ambiguous")
+            logger.info("Skipped GitHub outcome match because the project binding changed")
     if event_type in OPERATIONAL_WEBHOOK_EVENTS:
         change_intelligence.complete_observation(event["id"])
         return
