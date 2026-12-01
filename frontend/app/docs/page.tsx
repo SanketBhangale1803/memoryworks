@@ -38,14 +38,25 @@ const hostedTools = [
   ["record_orgmemory_outcome", "write", "Record what happened after a briefing."],
   ["orgmemory_ask", "read", "Answer with current company memory and evidence."],
   ["orgmemory_search_memories", "read", "Search source-backed atomic memories."],
-  ["orgmemory_get_company_profile · _project_profile · _service_profile", "read", "Profiles assembled from current memory."],
+  ["orgmemory_get_company_profile", "read", "Company profile assembled from current memory."],
+  ["orgmemory_get_project_profile", "read", "Project profile assembled from current memory."],
+  ["orgmemory_get_service_profile", "read", "Service profile assembled from current memory."],
   ["orgmemory_get_memory_graph", "read", "Memory graph counts and relationships."],
-  ["orgmemory_list_memory_conflicts · _memory_updates", "read", "Contradictions and newer-than relationships."],
-  ["orgmemory_list_source_revisions · _change_sets", "read", "Source history and memory commits."],
+  ["orgmemory_list_memory_conflicts", "read", "Evidence-backed contradictions."],
+  ["orgmemory_list_memory_updates", "read", "Newer-to-older memory relationships."],
+  ["orgmemory_list_source_revisions", "read", "Immutable source history."],
+  ["orgmemory_list_change_sets", "read", "Semantic memory commits."],
   ["orgmemory_list_skills", "read", "Company skills and whether they are stale."],
-  ["orgmemory_list_work · orgmemory_get_work", "read", "Memory Work packages."],
-  ["orgmemory_request_connector_action", "write", "Ask to write to a connected tool; always waits for approval."],
+  ["orgmemory_list_work", "read", "List Memory Work packages."],
+  ["orgmemory_get_work", "read", "Read a source-backed work package."],
+  ["orgmemory_request_connector_action", "write", "Request an external write; always waits for human approval."],
   ["orgmemory_list_connector_action_requests", "read", "Those requests and their status."],
+  ["orgmemory_ingest_github_repo", "write", "Queue a GitHub repository import; return its job ID."],
+  ["orgmemory_ingest_slack_channel", "write", "Queue a Slack channel import; return its job ID."],
+  ["orgmemory_upload_source", "write", "Queue pasted source ingestion; return its job ID."],
+  ["orgmemory_compile_skill", "write", "Compile current scoped memory into a versioned skill."],
+  ["orgmemory_create_work", "write", "Create a source-backed work package."],
+  ["orgmemory_complete_work_step", "write", "Report output for a work step; never approve a step."],
 ] as const;
 
 const quickstartDocker = `# 1. Configure once — every provider key is optional.
@@ -328,9 +339,11 @@ export default function DocsPage() {
               </span>
             </div>
             <p>
-              Tokens carry <code>read</code> and, if you approve it, <code>write</code>. Writes
-              only record outcomes or request connector actions, which still wait for a person
-              to approve them.
+              Tokens carry <code>read</code> and, if you approve it, <code>write</code>. Write access allows source imports, skill compilation, work creation and completion,
+              outcome reporting, and connector action requests. Imports return a job ID; poll
+              <code>/api/ingest/jobs/{"{job_id}"}</code> for results. GitHub imports accept repository
+              URLs or owner/repo slugs, never server paths. External connector writes and work
+              approvals still require a person in the web app.
             </p>
             <div className="docs-api-table" aria-label="Hosted MCP tools">
               {hostedTools.map(([name, scope, purpose]) => (

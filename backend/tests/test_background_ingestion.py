@@ -21,7 +21,10 @@ from app.core.database import connect, row, utcnow
 def _client_and_token(email: str) -> tuple[TestClient, str, str]:
     from app.main import app
 
-    client = TestClient(app)
+    async def local_app(scope, receive, send):
+        await app({**scope, "client": ("127.0.0.1", 12345)}, receive, send)
+
+    client = TestClient(local_app)
     token = client.post(
         "/api/auth/dev-login", json={"email": email, "display_name": "Ingest"}
     ).json()["token"]

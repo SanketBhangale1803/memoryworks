@@ -481,6 +481,13 @@ class RepositoryIngestor:
         return total, 0
 
     def _checkout(self, source: str, project_id: str) -> tuple[Path, bool]:
+        if source.startswith(("http://", "https://", "git@", "ssh://")):
+            # Remote inputs must not hit local path/mount fallbacks (a valid
+            # GitHub URL can itself contain /startup/ in its repository path).
+            target = settings.repo_cache_dir / project_id
+            target.parent.mkdir(parents=True, exist_ok=True)
+            self.github.clone(source, target)
+            return target, True
         # Production accepts only remote repository URLs. A local path would
         # let any readable directory — including host mounts — become ingested
         # source content. Development keeps local checkouts for the ingest cache.

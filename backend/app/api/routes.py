@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import ipaddress
 import json
 import logging
 import queue
@@ -11,7 +12,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from threading import Lock, Thread
 from typing import Any
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlparse
 
 import httpx
 from fastapi import (
@@ -283,14 +284,8 @@ def _authorize_project(project_id: str, authorization: str | None, write: bool =
 
 def _authorize_project_for_principal(principal: dict, project_id: str, write: bool = False) -> dict:
     """Project authorization for an already-resolved principal (HTTP or agent)."""
-    if write and principal["role"] == "viewer":
-        raise HTTPException(403, "Viewer role cannot make reliability decisions")
-    if (
-        write
-        and principal.get("auth_type") == "mcp_oauth"
-        and "write" not in principal.get("oauth_scopes", [])
-    ):
-        raise HTTPException(403, "MCP OAuth token does not include the write scope")
+    if write:
+        _require_memory_write(principal)
     if not row("SELECT id FROM projects WHERE id=?", (project_id,)):
         raise HTTPException(404, "Project not found")
     linked = rows("SELECT workspace_id FROM workspace_projects WHERE project_id=?", (project_id,))
@@ -310,6 +305,15 @@ def _authorize_project_for_principal(principal: dict, project_id: str, write: bo
         if not scopes.can_access_project(project_id, team_ids, write=write):
             raise HTTPException(403, "Project is restricted to another team")
     return principal
+
+
+def _require_memory_write(principal: dict) -> None:
+    if principal["role"] == "viewer":
+        raise HTTPException(403, "Viewer role cannot make reliability decisions")
+    if principal.get("auth_type") == "mcp_oauth" and "write" not in principal.get(
+        "oauth_scopes", []
+    ):
+        raise HTTPException(403, "MCP OAuth token does not include the write scope")
 
 
 def _principal_team_ids(principal: dict) -> list[str] | None:
@@ -1603,9 +1607,35 @@ def _run_github_ingest_job(
         _fail_job(job_id, exc)
 
 
+def _local_repository_ingest_allowed(request: Request, principal: dict) -> bool:
+    if (
+        settings.environment.casefold() != "development"
+        or settings.public_demo_mode
+        or principal.get("auth_type") == "mcp_oauth"
+        or any(
+            key in request.headers
+            for key in (
+                "forwarded",
+                "x-forwarded-for",
+                "x-forwarded-host",
+                "x-forwarded-proto",
+            )
+        )
+    ):
+        return False
+    configured_host = urlparse(settings.public_base_url).hostname
+    if configured_host and configured_host not in {"localhost", "127.0.0.1", "::1"}:
+        return False
+    try:
+        return bool(request.client and ipaddress.ip_address(request.client.host).is_loopback)
+    except ValueError:
+        return False
+
+
 @router.post("/ingest/github")
 def ingest_github(
     request: GitHubIngestRequest,
+    http_request: Request,
     background_tasks: BackgroundTasks,
     authorization: str | None = Header(default=None),
 ):
@@ -1617,6 +1647,30 @@ def ingest_github(
     open. Without it the call blocks and returns the full result, as before.
     """
     principal = _authorize_workspace(authorization, request.workspace_id or "")
+    _require_memory_write(principal)
+    source = request.repo_url_or_path.strip()
+    slug = github_repository_slug(source)
+    if slug:
+        # A slug must never be interpreted as a relative server directory.
+        if "://" not in source:
+            source = f"https://github.com/{slug}"
+    elif not _local_repository_ingest_allowed(http_request, principal):
+        raise HTTPException(
+            403,
+            "Local repository paths require a trusted local development caller; use a GitHub repository URL",
+        )
+    request = request.model_copy(update={"repo_url_or_path": source})
+    # Re-ingestion can update an existing project. Workspace membership alone
+    # does not authorize writing a repository restricted to another team.
+    for project in rows(
+        """SELECT p.id,p.repository FROM projects p JOIN workspace_projects wp ON wp.project_id=p.id
+           WHERE wp.workspace_id=?""",
+        (principal["active_workspace_id"],),
+    ):
+        if project["repository"] == source or (
+            slug and github_repository_slug(project["repository"]) == slug
+        ):
+            _authorize_project_for_principal(principal, project["id"], write=True)
     team_ids = _validate_team_scope(principal, request.team_ids)
     connector = GitHubConnector(ConnectorSecrets(principal["active_workspace_id"], principal["id"]))
     workspace_id = principal["active_workspace_id"]
@@ -1740,10 +1794,34 @@ def _run_github_inventory(
 
 
 @router.post("/ingest/upload")
-def ingest_upload(request: UploadRequest, authorization: str | None = Header(default=None)):
+def ingest_upload(
+    request: UploadRequest,
+    background_tasks: BackgroundTasks,
+    authorization: str | None = Header(default=None),
+):
     principal = _authorize_project(request.project_id, authorization, write=True)
     team_ids = _validate_team_scope(principal, request.team_ids)
     job_id = _create_job("upload", request.title, project_id=request.project_id)
+    if request.background:
+        background_jobs.enqueue(
+            "source.ingest",
+            {
+                "source": "upload",
+                "request": request.model_dump(),
+                "job_id": job_id,
+                "workspace_id": principal["active_workspace_id"],
+                "user_id": principal["id"],
+                "team_ids": team_ids,
+            },
+            background_tasks=background_tasks,
+        )
+        return {"job_id": job_id, "status": "running"}
+    return _ingest_upload_source(request, principal, team_ids, job_id)
+
+
+def _ingest_upload_source(
+    request: UploadRequest, principal: dict, team_ids: list[str], job_id: str
+) -> dict:
     try:
         result = ingestion.ingest_item(
             request.project_id,
@@ -1862,10 +1940,34 @@ def ingest_website(request: WebIngestRequest, authorization: str | None = Header
 
 
 @router.post("/ingest/slack")
-def ingest_slack(request: SlackIngestRequest, authorization: str | None = Header(default=None)):
+def ingest_slack(
+    request: SlackIngestRequest,
+    background_tasks: BackgroundTasks,
+    authorization: str | None = Header(default=None),
+):
     principal = _authorize_project(request.project_id, authorization, write=True)
     team_ids = _validate_team_scope(principal, request.team_ids)
     job_id = _create_job("slack", request.channel_id, project_id=request.project_id)
+    if request.background:
+        background_jobs.enqueue(
+            "source.ingest",
+            {
+                "source": "slack",
+                "request": request.model_dump(),
+                "job_id": job_id,
+                "workspace_id": principal["active_workspace_id"],
+                "user_id": principal["id"],
+                "team_ids": team_ids,
+            },
+            background_tasks=background_tasks,
+        )
+        return {"job_id": job_id, "status": "running"}
+    return _ingest_slack_source(request, principal, team_ids, job_id)
+
+
+def _ingest_slack_source(
+    request: SlackIngestRequest, principal: dict, team_ids: list[str], job_id: str
+) -> dict:
     try:
         connector = SlackConnector(
             ConnectorSecrets(principal["active_workspace_id"], principal["id"])
@@ -2673,10 +2775,36 @@ def list_memory_work(
 
 
 def _authorize_memory_work(work_id: str, authorization: str | None, *, write: bool = False):
-    item = row("SELECT project_id FROM memory_work WHERE id=?", (work_id,))
+    item = row(
+        "SELECT project_id,workspace_id,context_json FROM memory_work WHERE id=?", (work_id,)
+    )
     if not item:
         raise HTTPException(404, "Memory Work not found")
     principal = _authorize_project(item["project_id"], authorization, write=write)
+    if item["workspace_id"] != principal["active_workspace_id"]:
+        raise HTTPException(403, "Memory Work is not in the active workspace")
+    team_ids = _principal_team_ids(principal)
+    if team_ids is not None:
+        # Completion returns the saved context packet. Project write access
+        # must not reveal another team's source evidence captured earlier.
+        context = json.loads(item["context_json"] or "{}")
+        for field in ("memory_units", "evidence"):
+            for evidence in context.get(field) or []:
+                evidence_project = str(evidence.get("project_id") or item["project_id"])
+                _authorize_project_for_principal(principal, evidence_project)
+                source_ids = set(evidence.get("source_ids") or [])
+                if evidence.get("source_id"):
+                    source_ids.add(evidence["source_id"])
+                if source_ids - scopes.visible_source_ids(evidence_project, source_ids, team_ids):
+                    raise HTTPException(
+                        403, "Memory Work contains evidence restricted to another team"
+                    )
+                if field == "memory_units":
+                    visible = scopes.visible_memory_ids(evidence_project, team_ids)
+                    if visible is not None and evidence.get("id") not in visible:
+                        raise HTTPException(
+                            403, "Memory Work contains memory restricted to another team"
+                        )
     return item, principal
 
 
@@ -3174,11 +3302,18 @@ def compile_memory_skill(
     request: SkillCompileRequest, authorization: str | None = Header(default=None)
 ):
     principal = _authorize_project(request.project_id, authorization, write=True)
+    if request.team_id:
+        _validate_team_scope(principal, [request.team_id])
     team_ids = _principal_team_ids(principal)
     if request.team_id and team_ids is not None and request.team_id not in team_ids:
         raise HTTPException(403, "Skill scope is outside the caller's teams")
     current = company_memory.list(
-        request.project_id, latest=True, limit=1000, allowed_team_ids=team_ids
+        request.project_id,
+        latest=True,
+        limit=1000,
+        # A shared skill may only contain shared evidence. A team skill may
+        # contain that team's evidence, even when compiled by an owner.
+        allowed_team_ids=[request.team_id] if request.team_id else [],
     )
     try:
         return company_brain.compile_skill(
@@ -4813,6 +4948,25 @@ def _fail_job(job_id: str, exc: Exception) -> None:
 # ---- background job handlers (app.jobs). Payloads carry ids, not live objects,
 # so whichever process claims the job — this API or `python -m app.worker` —
 # can rebuild what it needs.
+
+
+@background_jobs.handler("source.ingest")
+def _source_ingest_job(payload: dict[str, Any]) -> None:
+    principal = {
+        "id": payload["user_id"],
+        "active_workspace_id": payload["workspace_id"],
+    }
+    functions = {
+        "upload": (UploadRequest, _ingest_upload_source),
+        "slack": (SlackIngestRequest, _ingest_slack_source),
+    }
+    model, ingest_source = functions[payload["source"]]
+    ingest_source(
+        model(**payload["request"]),
+        principal,
+        list(payload["team_ids"]),
+        payload["job_id"],
+    )
 
 
 @background_jobs.handler("github.ingest")
