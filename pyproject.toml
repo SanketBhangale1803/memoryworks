@@ -1,0 +1,4 @@
+# Match backend/pyproject.toml for checks covering both backend and MCP.
+[tool.black]
+line-length = 100
+target-version = ["py311"]

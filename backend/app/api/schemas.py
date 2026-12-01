@@ -79,6 +79,7 @@ class UploadRequest(BaseModel):
     team_ids: list[str] = Field(default_factory=list, max_length=50)
     artifact_type: str = Field(default="", max_length=100)
     artifact_name: str = Field(default="", max_length=500)
+    background: bool = False
 
 
 class SlackIngestRequest(BaseModel):
@@ -86,6 +87,7 @@ class SlackIngestRequest(BaseModel):
     channel_id: str
     limit: int = Field(200, ge=1, le=1000)
     team_ids: list[str] = Field(default_factory=list, max_length=50)
+    background: bool = False
 
 
 class ChatImportRequest(BaseModel):

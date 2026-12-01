@@ -29,8 +29,8 @@ _CONSENT_PURPOSE = "mcp_oauth_consent"
 _SCOPE_DESCRIPTIONS = {
     "read": "Read memories, answers, briefings, and sources in this workspace",
     "write": (
-        "Record outcomes, propose memories, and start imports. Changes to memory and "
-        "connector writes still wait for a person to approve them"
+        "Import sources, upload knowledge, compile skills, create work, and report results. "
+        "External connector writes and work approvals still require a person"
     ),
 }
 

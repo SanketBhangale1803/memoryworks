@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import warnings
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
 from mcp.server.auth.middleware.auth_context import get_access_token
@@ -43,7 +45,10 @@ def _enabled(value: str) -> bool:
 
 
 API_URL = _env(
-    "MEMORYWORKS_API_URL", "ORGMEMORY_API_URL", "RUNBOOK_API_URL", default="http://localhost:8000"
+    "MEMORYWORKS_API_URL",
+    "ORGMEMORY_API_URL",
+    "RUNBOOK_API_URL",
+    default="http://localhost:8000",
 ).rstrip("/")
 API_KEY = _env("MEMORYWORKS_API_KEY", "ORGMEMORY_API_KEY", "RUNBOOK_API_KEY").strip()
 MCP_HOST = _env("MEMORYWORKS_MCP_HOST", "ORGMEMORY_MCP_HOST", "MCP_HOST", default="0.0.0.0")
@@ -138,9 +143,7 @@ class MemoryWorksMCP(FastMCP):
         app.router.routes.insert(0, Route(path, endpoint=endpoint, methods=["GET", "OPTIONS"]))
         bare = "/.well-known/oauth-protected-resource"
         if path != bare:
-            app.router.routes.insert(
-                1, Route(bare, endpoint=endpoint, methods=["GET", "OPTIONS"])
-            )
+            app.router.routes.insert(1, Route(bare, endpoint=endpoint, methods=["GET", "OPTIONS"]))
         return app
 
 
@@ -167,9 +170,7 @@ mcp = MemoryWorksMCP(
     json_response=True,
 )
 
-READ_ONLY = ToolAnnotations(
-    readOnlyHint=True, destructiveHint=False, idempotentHint=True
-)
+READ_ONLY = ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True)
 WRITE_REQUEST = ToolAnnotations(
     readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=True
 )
@@ -178,30 +179,64 @@ APPEND_ONLY = ToolAnnotations(
 )
 
 
+def _github_repository_url(value: str) -> str:
+    text = value.strip()
+    if "://" in text:
+        parsed = urlsplit(text)
+        if (
+            parsed.scheme not in {"http", "https"}
+            or parsed.netloc.casefold() != "github.com"
+            or parsed.query
+            or parsed.fragment
+        ):
+            raise ValueError("Use a GitHub repository URL or owner/repo slug")
+        text = parsed.path.strip("/").removesuffix(".git")
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", text) or any(
+        part in {".", ".."} for part in text.split("/")
+    ):
+        raise ValueError("Use a GitHub repository URL or owner/repo slug")
+    return f"https://github.com/{text}"
+
+
+@mcp.tool(annotations=APPEND_ONLY, meta={"orgmemory/toolKind": "write"})
 def orgmemory_ingest_github_repo(repo_url_or_path: str, project_name: str) -> dict:
-    """Ingest GitHub evidence and extract source-backed company memories."""
+    """Queue a GitHub repository import; return its ingestion job ID.
+
+    Accepts a GitHub repository URL or owner/repo slug, never a server path.
+    Poll /api/ingest/jobs/{job_id} for completion.
+    """
+    repository = _github_repository_url(repo_url_or_path)
     return call(
         "POST",
         "/api/ingest/github",
-        {"repo_url_or_path": repo_url_or_path, "project_name": project_name},
+        {
+            "repo_url_or_path": repository,
+            "project_name": project_name,
+            "background": True,
+        },
+        required_scope="write",
     )
 
 
-def orgmemory_ingest_slack_channel(
-    project_id: str, channel_id: str, limit: int = 200
-) -> dict:
-    """Ingest a Slack channel and extract decisions, facts, owners, and conventions."""
+@mcp.tool(annotations=APPEND_ONLY, meta={"orgmemory/toolKind": "write"})
+def orgmemory_ingest_slack_channel(project_id: str, channel_id: str, limit: int = 200) -> dict:
+    """Queue a Slack channel import; return its job ID for /api/ingest/jobs/{job_id}."""
     return call(
         "POST",
         "/api/ingest/slack",
-        {"project_id": project_id, "channel_id": channel_id, "limit": limit},
+        {
+            "project_id": project_id,
+            "channel_id": channel_id,
+            "limit": limit,
+            "background": True,
+        },
+        required_scope="write",
     )
 
 
-def orgmemory_upload_source(
-    project_id: str, source_type: str, title: str, content: str
-) -> dict:
-    """Upload company knowledge into the source, chunk, and atomic-memory pipeline."""
+@mcp.tool(annotations=APPEND_ONLY, meta={"orgmemory/toolKind": "write"})
+def orgmemory_upload_source(project_id: str, source_type: str, title: str, content: str) -> dict:
+    """Queue pasted source ingestion; return its job ID for /api/ingest/jobs/{job_id}."""
     return call(
         "POST",
         "/api/ingest/upload",
@@ -210,7 +245,9 @@ def orgmemory_upload_source(
             "source_type": source_type,
             "title": title,
             "content": content,
+            "background": True,
         },
+        required_scope="write",
     )
 
 
@@ -275,15 +312,11 @@ def record_orgmemory_outcome(
 @mcp.tool(annotations=READ_ONLY, meta={"orgmemory/toolKind": "read"})
 def orgmemory_ask(project_id: str, query: str) -> dict:
     """Ask with current company memory; returns memory units, evidence, and retrieval trace."""
-    return call(
-        "POST", "/api/ask", {"project_id": project_id, "query": f"@orgmemory {query}"}
-    )
+    return call("POST", "/api/ask", {"project_id": project_id, "query": f"@orgmemory {query}"})
 
 
 @mcp.tool(annotations=READ_ONLY, meta={"orgmemory/toolKind": "read"})
-def orgmemory_search_memories(
-    project_id: str, memory_type: str = "", latest: bool = True
-) -> list:
+def orgmemory_search_memories(project_id: str, memory_type: str = "", latest: bool = True) -> list:
     """Search source-backed atomic memories for a project."""
     return call(
         "GET",
@@ -306,9 +339,7 @@ def orgmemory_get_project_profile(project_id: str) -> dict:
 @mcp.tool(annotations=READ_ONLY, meta={"orgmemory/toolKind": "read"})
 def orgmemory_get_service_profile(project_id: str, service_name: str) -> dict:
     """Get current memory for one service."""
-    return call(
-        "GET", f"/api/memory/profiles/service/{service_name}?project_id={project_id}"
-    )
+    return call("GET", f"/api/memory/profiles/service/{service_name}?project_id={project_id}")
 
 
 @mcp.tool(annotations=READ_ONLY, meta={"orgmemory/toolKind": "read"})
@@ -342,12 +373,14 @@ def orgmemory_list_change_sets(project_id: str, limit: int = 100) -> list:
     return call("GET", f"/api/memory/change-sets?project_id={project_id}&limit={limit}")
 
 
+@mcp.tool(annotations=APPEND_ONLY, meta={"orgmemory/toolKind": "write"})
 def orgmemory_compile_skill(project_id: str, name: str, team_id: str = "") -> dict:
     """Compile current policies and procedures into a versioned, evidence-backed agent skill."""
     return call(
         "POST",
         "/api/memory/skills/compile",
         {"project_id": project_id, "name": name, "team_id": team_id},
+        required_scope="write",
     )
 
 
@@ -357,12 +390,14 @@ def orgmemory_list_skills(project_id: str, status: str = "current") -> list:
     return call("GET", f"/api/memory/skills?project_id={project_id}&status={status}")
 
 
+@mcp.tool(annotations=APPEND_ONLY, meta={"orgmemory/toolKind": "write"})
 def orgmemory_create_work(project_id: str, objective: str) -> dict:
     """Create a source-backed work package for an AI worker from an outcome."""
     return call(
         "POST",
         "/api/work",
         {"project_id": project_id, "objective": objective},
+        required_scope="write",
     )
 
 
@@ -390,14 +425,14 @@ def orgmemory_resolve_work_step(
     raise ValueError("Resolve approvals in the MemoryWorks web or desktop client")
 
 
-def orgmemory_complete_work_step(
-    work_id: str, step_id: str, output: dict[str, Any]
-) -> dict:
+@mcp.tool(annotations=APPEND_ONLY, meta={"orgmemory/toolKind": "write"})
+def orgmemory_complete_work_step(work_id: str, step_id: str, output: dict[str, Any]) -> dict:
     """Report a worker result and exact output evidence back to MemoryWorks."""
     return call(
         "POST",
         f"/api/work/{work_id}/steps/{step_id}/complete",
         {"output": output},
+        required_scope="write",
     )
 
 
@@ -446,9 +481,7 @@ def call(
     if not bearer:
         raise PermissionError("MemoryWorks authentication is required")
     headers = {"Authorization": f"Bearer {bearer}"}
-    response = httpx.request(
-        method, f"{API_URL}{path}", json=payload, headers=headers, timeout=180
-    )
+    response = httpx.request(method, f"{API_URL}{path}", json=payload, headers=headers, timeout=180)
     response.raise_for_status()
     return response.json()
 
@@ -462,9 +495,7 @@ def runbook_ingest_github_repo(repo_url_or_path: str, project_name: str) -> dict
     )
 
 
-def runbook_ingest_slack_channel(
-    project_id: str, channel_id: str, limit: int = 200
-) -> dict:
+def runbook_ingest_slack_channel(project_id: str, channel_id: str, limit: int = 200) -> dict:
     """Ingest a connected Slack channel's message history."""
     return call(
         "POST",
@@ -473,9 +504,7 @@ def runbook_ingest_slack_channel(
     )
 
 
-def runbook_upload_knowledge(
-    project_id: str, source_type: str, title: str, content: str
-) -> dict:
+def runbook_upload_knowledge(project_id: str, source_type: str, title: str, content: str) -> dict:
     """Ingest pasted operational knowledge through the standard evidence pipeline."""
     return call(
         "POST",
@@ -497,9 +526,7 @@ def runbook_ask(project_id: str, query: str) -> dict:
 
 def runbook_extract_runbooks(project_id: str, query: str) -> dict:
     """Extract an executable, cited runbook from retrieved evidence."""
-    return call(
-        "POST", "/api/runbooks/extract", {"project_id": project_id, "query": query}
-    )
+    return call("POST", "/api/runbooks/extract", {"project_id": project_id, "query": query})
 
 
 @mcp.tool(annotations=READ_ONLY, meta={"orgmemory/toolKind": "read"})
@@ -616,13 +643,16 @@ if not ENABLE_LEGACY_TOOLS:
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="MemoryWorks MCP server")
-    parser.add_argument(
-        "--health", action="store_true", help="Check the backend and exit"
-    )
+    parser.add_argument("--health", action="store_true", help="Check the backend and exit")
     parser.add_argument(
         "--transport",
         choices=("stdio", "streamable-http"),
-        default=_env("MEMORYWORKS_MCP_TRANSPORT", "ORGMEMORY_MCP_TRANSPORT", "MCP_TRANSPORT", default="stdio"),
+        default=_env(
+            "MEMORYWORKS_MCP_TRANSPORT",
+            "ORGMEMORY_MCP_TRANSPORT",
+            "MCP_TRANSPORT",
+            default="stdio",
+        ),
         help="Use stdio locally or OAuth-authenticated Streamable HTTP remotely",
     )
     parser.add_argument("--host", default=MCP_HOST)

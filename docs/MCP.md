@@ -9,7 +9,7 @@
 | MCP server URL | `https://mcp.memoryworks.app/mcp` |
 | Transport | Streamable HTTP |
 | Authentication | OAuth 2.1 with PKCE and dynamic client registration. Sign in with your MemoryWorks account and approve the connector. **API keys are not accepted by the hosted server.** |
-| Scopes | `read` (answers, briefings, search), `write` (record outcomes, request connector actions; those requests still wait for human approval) |
+| Scopes | `read` (answers, briefings, search), `write` (import sources, compile skills, create work, report results, and request connector actions; external writes still wait for human approval) |
 
 **Claude Code**
 
@@ -39,6 +39,12 @@ Then run `/mcp` in Claude Code and choose **Authenticate**; a browser window ope
 | `orgmemory_list_work` / `orgmemory_get_work` | `read` | Memory Work packages |
 | `orgmemory_request_connector_action` | `write` | Ask to write to a connected tool; always waits for approval |
 | `orgmemory_list_connector_action_requests` | `read` | Those requests and their status |
+| `orgmemory_ingest_github_repo` | `write` | Queue a GitHub repository import; return its job ID |
+| `orgmemory_ingest_slack_channel` | `write` | Queue a Slack channel import; return its job ID |
+| `orgmemory_upload_source` | `write` | Queue pasted source ingestion; return its job ID |
+| `orgmemory_compile_skill` | `write` | Compile current scoped memory into a versioned skill |
+| `orgmemory_create_work` | `write` | Create a source-backed work package |
+| `orgmemory_complete_work_step` | `write` | Report output for a work step; never approve a step |
 
 A connector that was authorized with `read` only must be reconnected to get `write`.
 
@@ -92,11 +98,22 @@ Hosted and self-hosted servers register the same catalog (the scopes are in
 | `orgmemory_list_work` / `orgmemory_get_work` | Read source-backed work packages |
 | `orgmemory_request_connector_action` | Ask to write to a connected tool — always waits for approval |
 | `orgmemory_list_connector_action_requests` | See those requests and their status |
+| `orgmemory_ingest_github_repo` | Queue a GitHub repository import; return its job ID |
+| `orgmemory_ingest_slack_channel` | Queue a Slack channel import; return its job ID |
+| `orgmemory_upload_source` | Queue pasted source ingestion; return its job ID |
+| `orgmemory_compile_skill` | Compile current scoped memory into a versioned skill |
+| `orgmemory_create_work` | Create a source-backed work package |
+| `orgmemory_complete_work_step` | Report output for a work step; never approve a step |
 
-Importing sources (GitHub repositories, Slack channels, uploads), compiling
-skills, and creating or advancing work packages are not MCP tools. They change
-what company memory holds, so they run in the web app or through the REST API
-and SDK with a workspace key, where a person can review the result.
+Import, upload, compile, create, and completion tools require `write` scope.
+Source imports return an ingestion `job_id` immediately; poll
+`GET /api/ingest/jobs/{job_id}` with the same workspace credentials for status
+and results. GitHub imports accept a GitHub repository URL or `owner/repo` slug;
+MCP never accepts server filesystem paths. Work completion cannot bypass a
+pending human approval. Resolve approvals in the web app; connector writes
+still go through `orgmemory_request_connector_action` and a human.
+Skill compilation includes only evidence visible to the destination team;
+an empty `team_id` includes only workspace-visible evidence.
 `mcp_server/tests/test_preflight_tools.py` fails if this list and the
 registered tools drift apart.
 
