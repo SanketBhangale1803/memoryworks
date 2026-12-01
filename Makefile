@@ -2,7 +2,7 @@ SHELL := /bin/bash
 BACKEND_PY := backend/.venv/bin/python
 MCP_PY := mcp_server/.venv/bin/python
 
-.PHONY: memoryworks orgmemory runbook dev backend frontend mcp mcp-http test sdk-test sdk-install lint ci conference-check runtime-check format demo reset docker-up docker-down arcade-init graph-check benchmark
+.PHONY: memoryworks orgmemory runbook dev backend frontend mcp mcp-http test sdk-test sdk-install lint ci conference-check runtime-check format demo reset docker-up docker-down arcade-init graph-check benchmark briefing-eval
 
 memoryworks:
 	docker compose --profile mcp up --build
@@ -44,8 +44,13 @@ mcp-http: $(MCP_PY)
 
 test: $(BACKEND_PY) frontend/node_modules
 	$(BACKEND_PY) -m pytest backend
+	$(BACKEND_PY) -m pytest -q mcp_server/tests
 	cd frontend && npm test
 	PYTHONPATH=python_sdk/src $(BACKEND_PY) -m pytest -q python_sdk/tests
+
+# Same gate as CI: the hermetic, lexical briefing eval at the pinned pass rate.
+briefing-eval: $(BACKEND_PY)
+	cd backend && .venv/bin/python evals/briefing_eval.py --min-pass 0.9
 
 sdk-test: $(BACKEND_PY)
 	PYTHONPATH=python_sdk/src $(BACKEND_PY) -m pytest -q python_sdk/tests
@@ -58,7 +63,7 @@ lint: $(BACKEND_PY) frontend/node_modules
 	$(BACKEND_PY) -m black --check backend/app backend/tests backend/scripts
 	cd frontend && npx tsc --noEmit
 
-ci: test lint
+ci: test lint briefing-eval
 	cd frontend && npm run build
 
 conference-check: ci
@@ -86,5 +91,6 @@ demo:
 reset:
 	docker compose exec backend python scripts/reset.py
 
-benchmark:
-	$(MAKE) -C ../hcag benchmark
+# The old target pointed at ../hcag, a repository that no longer ships with
+# MemoryWorks. The briefing eval is the benchmark this repo owns.
+benchmark: briefing-eval

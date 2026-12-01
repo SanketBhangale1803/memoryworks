@@ -36,6 +36,11 @@ jobs:
         run: python -m black --check -q app tests scripts
       - name: Tests
         run: python -m pytest tests -q --tb=short -n auto
+      # Lexical and hermetic (throwaway SQLite, in-memory graph, no model
+      # keys). Pinned just under the measured 11/12 on main (30 Nov 2026);
+      # raise it as cases are fixed, never lower it to land a change.
+      - name: Briefing eval
+        run: python evals/briefing_eval.py --min-pass 0.9
 
   frontend:
     name: Frontend (tests, typecheck, build)
