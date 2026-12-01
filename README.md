@@ -468,23 +468,21 @@ make mcp-http   # streamable HTTP on :8001, with OAuth
 claude mcp add --transport http memoryworks https://mcp.memoryworks.app/mcp
 ```
 
-ChatGPT, Claude, and the hosted tool list are in [Connect your agent](docs/MCP.md#connect-your-agent-hosted). An `om_live_…` API key is only for the local stdio bridge against your own backend. The full catalog a self-hosted server can expose:
+ChatGPT, Claude, and the hosted tool list are in [Connect your agent](docs/MCP.md#connect-your-agent-hosted). An `om_live_…` API key is only for the local stdio bridge against your own backend. Hosted and self-hosted servers register the same tools:
 
 ```text
 get_orgmemory_briefing                 record_orgmemory_outcome
-orgmemory_ingest_github_repo           orgmemory_ingest_slack_channel
-orgmemory_upload_source
 orgmemory_ask                          orgmemory_get_memory_graph
 orgmemory_search_memories              orgmemory_list_memory_conflicts
 orgmemory_get_company_profile          orgmemory_list_memory_updates
 orgmemory_get_project_profile          orgmemory_list_source_revisions
 orgmemory_get_service_profile          orgmemory_list_change_sets
-orgmemory_list_skills                  orgmemory_compile_skill
-orgmemory_create_work                  orgmemory_list_work
-orgmemory_get_work                     orgmemory_resolve_work_step
-orgmemory_complete_work_step           orgmemory_request_connector_action
+orgmemory_list_skills                  orgmemory_list_work
+orgmemory_get_work                     orgmemory_request_connector_action
 orgmemory_list_connector_action_requests
 ```
+
+Importing sources, compiling skills, and creating or advancing work packages run in the web app or through the REST API and SDK, not over MCP.
 
 Tool names keep the `orgmemory` prefix because MCP clients and agent prompts call them by name. Compatibility tools from the product's earlier direction stay hidden unless `ORGMEMORY_ENABLE_LEGACY_TOOLS=true`. The server reads `MEMORYWORKS_API_URL`, `MEMORYWORKS_API_KEY`, and `MEMORYWORKS_MCP_*`; the older `ORGMEMORY_*` and `RUNBOOK_*` names still work with a deprecation warning. See [`docs/MCP.md`](docs/MCP.md).
 
@@ -595,10 +593,10 @@ npm --prefix frontend test
 
 | Suite | Result |
 |---|---|
-| Backend (`pytest backend`) | 592 passed, 1 skipped (deliberate live-LLM contract test) |
+| Backend (`pytest backend`) | 614 passed, 1 skipped (deliberate live-LLM contract test) |
 | Frontend (`node:test`) | 43 passed |
-| Python SDK | 9 passed |
-| MCP server (`pytest mcp_server/tests`) | 17 passed |
+| Python SDK | 38 passed |
+| MCP server (`pytest mcp_server/tests`) | 19 passed |
 | `ruff` / `black` / `tsc` | clean |
 | `next build` | succeeds |
 

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -51,6 +52,44 @@ def test_default_catalog_exposes_preflight_and_hides_legacy_tools() -> None:
     assert not any(name.startswith("runbook_") for name in by_name)
     assert by_name["get_orgmemory_briefing"].annotations.readOnlyHint is True
     assert by_name["record_orgmemory_outcome"].annotations.idempotentHint is False
+
+
+REPO = Path(__file__).resolve().parents[2]
+_TOOL_NAME = re.compile(
+    r"\b(?:get_orgmemory_briefing|record_orgmemory_outcome|orgmemory_[a-z_]+)\b"
+)
+
+
+def _documented_tools(text: str) -> set[str]:
+    return set(_TOOL_NAME.findall(text))
+
+
+def test_documented_catalog_matches_the_registered_tools() -> None:
+    registered = {tool.name for tool in asyncio.run(server.mcp.list_tools())}
+    mcp_doc = (REPO / "docs" / "MCP.md").read_text()
+    tables = "\n".join(line for line in mcp_doc.splitlines() if line.startswith("|"))
+    assert _documented_tools(tables) == registered
+
+    readme = (REPO / "README.md").read_text()
+    section = readme.split(
+        "Hosted and self-hosted servers register the same tools:", 1
+    )[1]
+    listing = section.split("```text", 1)[1].split("```", 1)[0]
+    assert _documented_tools(listing) == registered
+
+
+def test_memory_changing_tools_stay_off_mcp() -> None:
+    registered = {tool.name for tool in asyncio.run(server.mcp.list_tools())}
+    for name in (
+        "orgmemory_ingest_github_repo",
+        "orgmemory_ingest_slack_channel",
+        "orgmemory_upload_source",
+        "orgmemory_compile_skill",
+        "orgmemory_create_work",
+        "orgmemory_complete_work_step",
+        "orgmemory_resolve_work_step",
+    ):
+        assert name not in registered
 
 
 def test_briefing_uses_read_scope_and_preserves_the_backend_payload(

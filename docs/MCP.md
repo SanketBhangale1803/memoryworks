@@ -73,14 +73,11 @@ not permission to proceed.
 
 ## Company-memory tools
 
-The full catalog below is what a self-hosted server can expose; the hosted
-server's list is in [Connect your agent](#connect-your-agent-hosted).
+Hosted and self-hosted servers register the same catalog (the scopes are in
+[Connect your agent](#connect-your-agent-hosted)):
 
 | Tool | Purpose |
 |---|---|
-| `orgmemory_ingest_github_repo` | Ingest repository evidence and extract atomic memory |
-| `orgmemory_ingest_slack_channel` | Ingest source-backed team decisions and conventions |
-| `orgmemory_upload_source` | Upload docs, reports, or pasted company knowledge |
 | `orgmemory_ask` | Build a governed context envelope and answer with evidence |
 | `orgmemory_search_memories` | Search current typed memory units |
 | `orgmemory_get_company_profile` | Assemble the current company profile |
@@ -91,12 +88,17 @@ server's list is in [Connect your agent](#connect-your-agent-hosted).
 | `orgmemory_list_memory_updates` | List newer-to-older memory relationships |
 | `orgmemory_list_source_revisions` | Inspect immutable source history |
 | `orgmemory_list_change_sets` | Inspect semantic memory commits and impacts |
-| `orgmemory_compile_skill` | Compile current policy/procedure memory into a versioned agent skill |
 | `orgmemory_list_skills` | List current or stale skill specs |
-| `orgmemory_create_work` / `orgmemory_list_work` / `orgmemory_get_work` | Create and read source-backed work packages |
-| `orgmemory_resolve_work_step` / `orgmemory_complete_work_step` | Move a work package forward and return result evidence |
+| `orgmemory_list_work` / `orgmemory_get_work` | Read source-backed work packages |
 | `orgmemory_request_connector_action` | Ask to write to a connected tool — always waits for approval |
 | `orgmemory_list_connector_action_requests` | See those requests and their status |
+
+Importing sources (GitHub repositories, Slack channels, uploads), compiling
+skills, and creating or advancing work packages are not MCP tools. They change
+what company memory holds, so they run in the web app or through the REST API
+and SDK with a workspace key, where a person can review the result.
+`mcp_server/tests/test_preflight_tools.py` fails if this list and the
+registered tools drift apart.
 
 Tool names keep the `orgmemory` prefix on purpose: clients and agent prompts
 call them by name, so renaming them would break existing setups.
