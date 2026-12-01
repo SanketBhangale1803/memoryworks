@@ -26,7 +26,7 @@ from fastapi import (
     Response,
     UploadFile,
 )
-from fastapi.responses import RedirectResponse, StreamingResponse
+from fastapi.responses import JSONResponse, RedirectResponse, StreamingResponse
 
 from app import jobs as background_jobs
 from app.approvals import ApprovalService
@@ -64,7 +64,11 @@ from app.company_context import CompanyContextService
 from app.connectors.application import MemoryWorksSyncApplier
 from app.connectors.base import WebhookRequest
 from app.connectors.github import GitHubConnector
-from app.connectors.github.signals import normalize_webhook
+from app.connectors.github.signals import (
+    OPERATIONAL_WEBHOOK_EVENTS,
+    github_repository_slug,
+    normalize_webhook,
+)
 from app.connectors.runtime import ConnectorRuntime
 from app.connectors.slack import SlackConnector
 from app.connectors.status import record_auth_outcome
@@ -1115,7 +1119,8 @@ def repair_project_memory(
 
 
 def _github_webhook_projects(repository: str) -> list[dict]:
-    if not repository:
+    wanted = _normalize_repo_slug(repository)
+    if not wanted:
         return []
     return [
         project
@@ -1123,19 +1128,17 @@ def _github_webhook_projects(repository: str) -> list[dict]:
             """SELECT p.*,wp.workspace_id FROM projects p
             LEFT JOIN workspace_projects wp ON wp.project_id=p.id"""
         )
-        if (GitHubConnector.slug(str(project.get("repository") or "")) or "").casefold()
-        == repository.casefold()
+        if _normalize_repo_slug(str(project.get("repository") or "")) == wanted
     ]
 
 
-def _github_webhook_project(repository: str) -> dict:
-    projects = _github_webhook_projects(repository)
-    if projects:
-        return projects[0]
-    raise HTTPException(404, "No MemoryWorks project is connected to this GitHub repository")
+def _normalize_repo_slug(value: str) -> str:
+    return github_repository_slug(value)
 
 
-def _process_github_webhook_event(event_id: str, payload: dict, workspace_id: str) -> None:
+def _process_github_webhook_event(
+    event_id: str, payload: dict, workspace_id: str, pr_hint: int | None = None
+) -> None:
     try:
         connector = GitHubConnector(ConnectorSecrets(workspace_id))
         repository = str((payload.get("repository") or {}).get("full_name") or "")
@@ -1145,6 +1148,12 @@ def _process_github_webhook_event(event_id: str, payload: dict, workspace_id: st
         )
         if not project:
             raise ValueError("The webhook project no longer exists")
+        if not row(
+            "SELECT 1 FROM workspace_projects WHERE workspace_id=? AND project_id=?",
+            (workspace_id, project["id"]),
+        ):
+            raise ValueError("The webhook project no longer belongs to this workspace")
+        _enqueue_github_signals_job(workspace_id, project["id"], repository, event_id, pr_hint)
         # A webhook is a source revision signal, not just a notification.
         # Reconcile the repository corpus first so HCAG can answer against the
         # new commit immediately after this background task completes.
@@ -1165,6 +1174,49 @@ def _process_github_webhook_event(event_id: str, payload: dict, workspace_id: st
         )
     except Exception as exc:
         change_intelligence.fail(event_id, str(exc))
+
+
+def _enqueue_github_signals_job(
+    workspace_id: str,
+    project_id: str,
+    repository: str,
+    key_seed: str,
+    pr_hint: int | None = None,
+) -> None:
+    """Queue a workspace-bound signals_only snapshot; needs a delegated grant."""
+    if not project_id or not _normalize_repo_slug(repository):
+        return
+    grant = row(
+        """SELECT user_id FROM oauth_token_grants
+        WHERE workspace_id=? AND provider='github' AND status='connected'
+        ORDER BY updated_at DESC LIMIT 1""",
+        (workspace_id,),
+    )
+    if not grant:
+        legacy = row(
+            """SELECT user_id FROM workspace_connector_accounts
+            WHERE workspace_id=? AND provider='github' AND status='connected'
+            ORDER BY updated_at DESC LIMIT 1""",
+            (workspace_id,),
+        )
+        grant = legacy
+    if not grant or not grant.get("user_id"):
+        return
+    slug = _normalize_repo_slug(repository)
+    hints = [{"kind": "pr", "number": int(pr_hint)}] if pr_hint else []
+    connector_sync.enqueue(
+        "github",
+        workspace_id,
+        str(grant["user_id"]),
+        slug,
+        project_id=project_id,
+        cursor={
+            "repository": slug,
+            "signals_only": True,
+            "signals": {"version": 1, "hints": hints},
+        },
+        idempotency_key=f"webhook:{key_seed}:{project_id}",
+    )
 
 
 def _process_slack_memory_event(event: dict) -> None:
@@ -1285,6 +1337,59 @@ async def github_change_webhook(
     repository = str((payload.get("repository") or {}).get("full_name") or "")
     projects = _github_webhook_projects(repository)
     delivery_id = x_github_delivery or hashlib.sha256(body).hexdigest()
+    if not projects:
+        # GitHub Apps can deliver events for repositories not connected here.
+        # A verified delivery with no destination is a successful no-op.
+        return {
+            "accepted": False,
+            "replayed": False,
+            "delivery_id": delivery_id,
+            "records_applied": 0,
+            "projects_refreshed": 0,
+        }
+    operational = x_github_event in OPERATIONAL_WEBHOOK_EVENTS
+    delegated_workspaces: set[str] = set()
+    receipts: list[dict] = []
+    errors: list[Exception] = []
+    if operational:
+        for workspace_id in sorted(
+            {str(project.get("workspace_id") or "") for project in projects} - {""}
+        ):
+            grant = (
+                row(
+                    """SELECT 1 FROM oauth_token_grants WHERE workspace_id=?
+                   AND provider='github' AND status='connected' AND user_id!=''""",
+                    (workspace_id,),
+                )
+                or row(
+                    """SELECT 1 FROM workspace_connector_accounts WHERE workspace_id=?
+                   AND provider='github' AND status='connected' AND user_id!=''""",
+                    (workspace_id,),
+                )
+            )
+            if not grant:
+                continue
+            # A workspace with delegated access must use verified polling;
+            # its enqueue failure must not switch it to the signed-only path.
+            delegated_workspaces.add(workspace_id)
+            try:
+                receipts.append(
+                    connector_sync.receive_webhook(
+                        "github",
+                        workspace_id,
+                        WebhookRequest(
+                            headers={
+                                key.casefold(): value for key, value in request.headers.items()
+                            },
+                            body=body,
+                        ),
+                    )
+                )
+            except Exception as exc:
+                # Continue every other workspace, including signed-only
+                # destinations. Returning the failure afterwards lets GitHub
+                # retry; each successful destination already has replay keys.
+                errors.append(exc)
     pull_request = payload.get("pull_request") or {}
     commit_sha = str(((pull_request.get("head") or {}).get("sha")) or payload.get("after") or "")
     source_url = str(
@@ -1293,11 +1398,24 @@ async def github_change_webhook(
         or (payload.get("repository") or {}).get("html_url")
         or ""
     )
+    pr_hint = None
+    if x_github_event == "pull_request" and payload.get("action") == "closed":
+        number = pull_request.get("number")
+        if isinstance(number, int) and number > 0:
+            pr_hint = number
     events: list[tuple[dict, bool]] = []
     for index, project in enumerate(projects):
-        # Deliveries are deduplicated by id; the first project keeps GitHub's
-        # own id so replays of earlier deliveries are still recognised.
-        project_delivery_id = delivery_id if index == 0 else f"{delivery_id}:{project['id']}"
+        workspace_id = str(project.get("workspace_id") or "")
+        if operational and (not workspace_id or workspace_id in delegated_workspaces):
+            continue
+        # Operational receipts belong to an explicit workspace/project pair,
+        # including when a project is linked into more than one workspace.
+        # Preserve the existing push/change delivery IDs for older replays.
+        project_delivery_id = (
+            f"{delivery_id}:{workspace_id}:{project['id']}"
+            if operational
+            else delivery_id if index == 0 else f"{delivery_id}:{project['id']}"
+        )
         event, created = change_intelligence.observe(
             project["id"],
             project_delivery_id,
@@ -1315,14 +1433,36 @@ async def github_change_webhook(
                     "event_id": event["id"],
                     "payload": payload,
                     "workspace_id": str(project.get("workspace_id") or ""),
+                    "pr_hint": pr_hint,
                 },
                 background_tasks=background_tasks,
             )
-    event, created = events[0]
+    if errors:
+        error = errors[0]
+        message = "GitHub webhook reconciliation failed"
+        status = 500
+        if isinstance(error, KeyError):
+            status, message = 404, str(error)
+        elif isinstance(error, ValueError):
+            message = str(error)
+            status = 401 if "signature" in message.casefold() else 400
+        # Raising HTTPException would discard response background tasks and
+        # delay other workspaces' signed observations. Keep those tasks even
+        # when one destination asks GitHub to retry the delivery.
+        return JSONResponse(
+            status_code=status, content={"detail": message}, background=background_tasks
+        )
+    if not events and len(receipts) == 1:
+        return receipts[0]
+    accepted = any(created for _, created in events) or any(
+        receipt.get("accepted") for receipt in receipts
+    )
     return {
-        **event,
-        "accepted": created,
-        "replayed": not created,
+        **(events[0][0] if events else {}),
+        "delivery_id": delivery_id,
+        "accepted": accepted,
+        "replayed": bool(events or receipts) and not accepted,
+        "records_applied": sum(receipt.get("records_applied", 0) for receipt in receipts),
         "projects_refreshed": sum(1 for _, was_created in events if was_created),
     }
 
@@ -3687,13 +3827,41 @@ def enqueue_connector_sync(
     if request.project_id:
         _authorize_project(request.project_id, authorization, write=True)
     try:
+        cursor = dict(request.cursor or {})
+        if provider == "github":
+            # Polling inputs are authoritative bindings, not caller hints:
+            # discard caller-supplied signals state, webhook hints, and the
+            # internal signals_only flag (only worker/webhook code builds
+            # those), then validate resource/cursor/project equality plus the
+            # exact workspace binding before anything is enqueued.
+            for forged in ("signals", "signals_only", "hints"):
+                cursor.pop(forged, None)
+            resource_slug = _normalize_repo_slug(request.resource_id)
+            if not resource_slug or "/" not in resource_slug:
+                raise ValueError("GitHub resource_id must be a repository slug")
+            cursor_repo = cursor.get("repository")
+            if cursor_repo and _normalize_repo_slug(str(cursor_repo)) != resource_slug:
+                raise ValueError("GitHub cursor repository must match resource_id")
+            cursor["repository"] = resource_slug
+            if request.project_id:
+                project = row("SELECT repository FROM projects WHERE id=?", (request.project_id,))
+                if not project:
+                    raise ValueError("Unknown project for GitHub sync")
+                if _normalize_repo_slug(str(project.get("repository") or "")) != resource_slug:
+                    raise ValueError("GitHub project repository must match resource_id")
+                binding = row(
+                    "SELECT 1 AS ok FROM workspace_projects WHERE workspace_id=? AND project_id=?",
+                    (principal["active_workspace_id"], request.project_id),
+                )
+                if not binding:
+                    raise ValueError("GitHub project is not in this workspace")
         return connector_sync.enqueue(
             provider,
             principal["active_workspace_id"],
             principal["id"],
             request.resource_id,
             project_id=request.project_id,
-            cursor=request.cursor,
+            cursor=cursor,
             idempotency_key=request.idempotency_key,
         )
     except Exception as exc:
@@ -4677,13 +4845,17 @@ def _github_webhook_job(payload: dict[str, Any]) -> None:
     event_type = event["event_type"].removeprefix("github_")
     records = normalize_webhook(event_type, payload["payload"])
     if records:
-        # The legacy endpoint has no workspace in its URL. A repository
-        # linked more than once cannot identify an authoritative destination.
-        projects = _github_webhook_projects(event["repository"])
-        if (
-            len(projects) == 1
-            and projects[0]["id"] == event["project_id"]
-            and projects[0].get("workspace_id") == payload["workspace_id"]
+        # The queued destination is explicit. Revalidate this workspace's
+        # project/repository binding without borrowing another workspace's
+        # matching project or treating multiple connections as ambiguous.
+        project = row(
+            """SELECT p.repository FROM projects p
+               JOIN workspace_projects wp ON wp.project_id=p.id
+               WHERE p.id=? AND wp.workspace_id=?""",
+            (event["project_id"], payload["workspace_id"]),
+        )
+        if project and _normalize_repo_slug(project["repository"]) == _normalize_repo_slug(
+            event["repository"]
         ):
             for record in records:
                 record_github_outcome(
@@ -4692,11 +4864,13 @@ def _github_webhook_job(payload: dict[str, Any]) -> None:
                     project_id=event["project_id"],
                 )
         else:
-            logger.info("Skipped GitHub outcome match because the project binding was ambiguous")
-    if event_type in {"workflow_run", "check_run", "deployment_status"}:
+            logger.info("Skipped GitHub outcome match because the project binding changed")
+    if event_type in OPERATIONAL_WEBHOOK_EVENTS:
         change_intelligence.complete_observation(event["id"])
         return
-    _process_github_webhook_event(payload["event_id"], payload["payload"], payload["workspace_id"])
+    _process_github_webhook_event(
+        payload["event_id"], payload["payload"], payload["workspace_id"], payload.get("pr_hint")
+    )
 
 
 @background_jobs.handler("slack.event")
