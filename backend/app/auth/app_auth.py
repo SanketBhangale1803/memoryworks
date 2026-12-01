@@ -24,6 +24,8 @@ PUBLIC_DEMO_SESSION_ISSUER = "orgmemory-public-demo"
 REAL_SESSION_PREFIX = "omr_"
 REAL_SESSION_ISSUER = "orgmemory-session"
 EMAIL_CODE_MAX_ATTEMPTS = 5
+# Every session (DB or portable omr_) lasts this long from sign-in.
+SESSION_DAYS = 7
 PUBLIC_DEMO_IDENTITIES = {
     "google": ("google@demo.orgmemory.invalid", "Google demo user"),
     "github": ("github@demo.orgmemory.invalid", "GitHub demo user"),
@@ -208,7 +210,7 @@ def _issue_portable_session(
     """
     principal = me_for_user(user_id, workspace_id)
     issued_at = datetime.now(UTC)
-    expires_at = issued_at + timedelta(days=7)
+    expires_at = issued_at + timedelta(days=SESSION_DAYS)
     session_id = new_id("ses")
     encoded = jwt.encode(
         {
@@ -482,7 +484,7 @@ def issue_public_demo_session(identity: str, display_name: str = "") -> dict[str
     """Issue a signed demo session that survives Vercel instance changes."""
     principal = ensure_public_demo_identity(identity, display_name)
     issued_at = datetime.now(UTC)
-    expires_at = issued_at + timedelta(days=7)
+    expires_at = issued_at + timedelta(days=SESSION_DAYS)
     encoded = jwt.encode(
         {
             "iss": PUBLIC_DEMO_SESSION_ISSUER,
@@ -617,7 +619,7 @@ def verify_email_login_code(email: str, code: str) -> dict[str, Any]:
 def issue_session(user_id: str, workspace_id: str | None = None) -> dict[str, Any]:
     token = _token()
     now = utcnow()
-    expires = (datetime.now(UTC) + timedelta(days=7)).isoformat()
+    expires = (datetime.now(UTC) + timedelta(days=SESSION_DAYS)).isoformat()
     with connect() as conn:
         conn.execute(
             """INSERT INTO sessions
@@ -843,7 +845,15 @@ def logout(token: str | None) -> dict[str, bool]:
                 (token_hash, utcnow()),
             )
             conn.execute("DELETE FROM sessions WHERE token_hash=?", (token_hash,))
+            _prune_revoked_sessions(conn)
     return {"logged_out": True}
+
+
+def _prune_revoked_sessions(conn) -> None:
+    # Every session expires 7 days after issue and is revoked after issue, so a
+    # tombstone older than that guards a token that is already dead.
+    cutoff = (datetime.now(UTC) - timedelta(days=SESSION_DAYS + 1)).isoformat()
+    conn.execute("DELETE FROM revoked_sessions WHERE revoked_at < ?", (cutoff,))
 
 
 def bearer_token(authorization: str | None) -> str | None:

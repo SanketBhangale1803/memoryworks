@@ -132,6 +132,14 @@ def test_a_read_scoped_token_can_still_read_and_brief(workspace):
     assert briefing.status_code == 200
 
 
+def test_a_read_scoped_token_can_be_introspected(workspace):
+    # The MCP server checks every incoming token through this endpoint; if a
+    # read-only token were refused here, read-only MCP connections would fail.
+    response = TestClient(app).post("/api/oauth/introspect", headers=_bearer(workspace["read"]))
+    assert response.status_code == 200
+    assert response.json()["active"] is True
+
+
 def test_a_write_scoped_token_can_change_state(workspace):
     created = TestClient(app).post(
         "/api/projects", headers=_bearer(workspace["write"]), json={"name": "Agent project"}

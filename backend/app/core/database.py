@@ -251,7 +251,13 @@ CREATE TABLE IF NOT EXISTS mcp_oauth_codes (
 CREATE TABLE IF NOT EXISTS mcp_refresh_tokens (
   token_hash TEXT PRIMARY KEY, client_id TEXT NOT NULL, user_id TEXT NOT NULL,
   workspace_id TEXT NOT NULL, scopes_json TEXT NOT NULL, expires_at TEXT NOT NULL,
-  created_at TEXT NOT NULL, revoked_at TEXT, rotated_to_hash TEXT
+  created_at TEXT NOT NULL, revoked_at TEXT, rotated_to_hash TEXT,
+  grant_id TEXT NOT NULL DEFAULT ''
+);
+-- One row per revoked MCP authorization. Access tokens carry their grant id,
+-- so revoking a refresh token also ends the access tokens issued alongside it.
+CREATE TABLE IF NOT EXISTS mcp_revoked_grants (
+  grant_id TEXT PRIMARY KEY, revoked_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS ingestion_jobs (
   id TEXT PRIMARY KEY, project_id TEXT, workspace_id TEXT, source TEXT NOT NULL,
@@ -731,6 +737,7 @@ def _migrate_columns(conn: sqlite3.Connection) -> None:
         ),
         ("action_events", {"idempotency_key": "TEXT NOT NULL DEFAULT ''"}),
         ("outcome_events", {"idempotency_key": "TEXT NOT NULL DEFAULT ''"}),
+        ("mcp_refresh_tokens", {"grant_id": "TEXT NOT NULL DEFAULT ''"}),
     ):
         columns = {record[1] for record in conn.execute(f"PRAGMA table_info({table})")}
         for name, definition in additions.items():

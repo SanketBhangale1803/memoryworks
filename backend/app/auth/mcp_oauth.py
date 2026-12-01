@@ -94,12 +94,19 @@ def register_mcp_client(
 
 
 def issue_access_token(
-    *, client_id: str, user_id: str, workspace_id: str, scopes: list[str]
+    *,
+    client_id: str,
+    user_id: str,
+    workspace_id: str,
+    scopes: list[str],
+    grant_id: str = "",
 ) -> tuple[str, int]:
     now = datetime.now(UTC)
     expires = now + timedelta(minutes=settings.mcp_oauth_access_token_minutes)
+    grant = {"gid": grant_id} if grant_id else {}
     token = jwt.encode(
         {
+            **grant,
             "iss": settings.mcp_oauth_issuer_url.rstrip("/"),
             "aud": settings.mcp_public_url.rstrip("/") + "/mcp",
             "sub": user_id,
@@ -129,8 +136,37 @@ def decode_mcp_access_token(token: str) -> dict[str, Any] | None:
         return None
     if not claims.get("sub") or not claims.get("workspace_id"):
         return None
+    if _grant_revoked(str(claims.get("gid") or "")):
+        return None
     claims["scopes"] = str(claims.get("scope") or "").split()
     return claims
+
+
+def _grant_revoked(grant_id: str) -> bool:
+    if not grant_id:
+        # Tokens minted before grants existed; they expire within the
+        # access-token lifetime on their own.
+        return False
+    return bool(row("SELECT 1 AS revoked FROM mcp_revoked_grants WHERE grant_id=?", (grant_id,)))
+
+
+def _revoke_grant(conn, grant_id: str) -> None:
+    now = utcnow()
+    conn.execute(
+        "INSERT OR IGNORE INTO mcp_revoked_grants(grant_id,revoked_at) VALUES (?,?)",
+        (grant_id, now),
+    )
+    conn.execute(
+        "UPDATE mcp_refresh_tokens SET revoked_at=? WHERE grant_id=? AND revoked_at IS NULL",
+        (now, grant_id),
+    )
+    # A grant's access tokens die within their own lifetime and its refresh
+    # tokens are marked revoked above, so old grant tombstones can go.
+    cutoff = datetime.now(UTC) - timedelta(minutes=settings.mcp_oauth_access_token_minutes)
+    conn.execute(
+        "DELETE FROM mcp_revoked_grants WHERE revoked_at < ?",
+        ((cutoff - timedelta(days=1)).isoformat(),),
+    )
 
 
 def principal_from_mcp_token(token: str) -> dict[str, Any] | None:
@@ -140,8 +176,10 @@ def principal_from_mcp_token(token: str) -> dict[str, Any] | None:
     membership = row(
         """SELECT wm.role,u.email,u.display_name FROM workspace_members wm
         JOIN users u ON u.id=wm.user_id
-        WHERE wm.workspace_id=? AND wm.user_id=? AND wm.status='active'""",
-        (claims["workspace_id"], claims["sub"]),
+        WHERE wm.workspace_id=? AND wm.user_id=? AND wm.status='active'
+          AND NOT EXISTS (SELECT 1 FROM mcp_oauth_clients c
+                          WHERE c.client_id=? AND c.revoked_at IS NOT NULL)""",
+        (claims["workspace_id"], claims["sub"], claims.get("client_id", "")),
     )
     if not membership:
         return None
@@ -453,6 +491,7 @@ def exchange_mcp_token(
             )
         user_id, workspace_id = authorization["user_id"], authorization["workspace_id"]
         scopes = json.loads(authorization["scopes_json"])
+        grant_id = new_id("mcpgrant")
     elif grant_type == "refresh_token":
         current = row(
             "SELECT * FROM mcp_refresh_tokens WHERE token_hash=?", (_hash(refresh_token),)
@@ -462,10 +501,12 @@ def exchange_mcp_token(
             or current["revoked_at"]
             or current["client_id"] != client_id
             or datetime.fromisoformat(current["expires_at"]) < datetime.now(UTC)
+            or _grant_revoked(current["grant_id"])
         ):
             raise HTTPException(400, "invalid_grant")
         user_id, workspace_id = current["user_id"], current["workspace_id"]
         scopes = json.loads(current["scopes_json"])
+        grant_id = current["grant_id"] or new_id("mcpgrant")
         with connect() as conn:
             conn.execute(
                 "UPDATE mcp_refresh_tokens SET revoked_at=? WHERE token_hash=?",
@@ -477,7 +518,11 @@ def exchange_mcp_token(
         raise HTTPException(400, "unsupported_grant_type")
 
     access_token, expires_in = issue_access_token(
-        client_id=client_id, user_id=user_id, workspace_id=workspace_id, scopes=scopes
+        client_id=client_id,
+        user_id=user_id,
+        workspace_id=workspace_id,
+        scopes=scopes,
+        grant_id=grant_id,
     )
     new_refresh = secrets.token_urlsafe(40)
     now = datetime.now(UTC)
@@ -485,8 +530,8 @@ def exchange_mcp_token(
         conn.execute(
             """INSERT INTO mcp_refresh_tokens
             (token_hash,client_id,user_id,workspace_id,scopes_json,expires_at,
-             created_at,revoked_at,rotated_to_hash)
-            VALUES (?,?,?,?,?,?,?,NULL,NULL)""",
+             created_at,revoked_at,rotated_to_hash,grant_id)
+            VALUES (?,?,?,?,?,?,?,NULL,NULL,?)""",
             (
                 _hash(new_refresh),
                 client_id,
@@ -495,6 +540,7 @@ def exchange_mcp_token(
                 json.dumps(scopes),
                 (now + timedelta(days=settings.mcp_oauth_refresh_token_days)).isoformat(),
                 now.isoformat(),
+                grant_id,
             ),
         )
     return {
@@ -508,11 +554,21 @@ def exchange_mcp_token(
 
 @oauth_router.post("/oauth/revoke")
 def revoke_mcp_token(token: str = Form(...)):
+    # RFC 7009: either token of a grant may be presented. Revoking ends the
+    # whole grant: its refresh tokens and every access token issued from it.
+    refresh = row("SELECT grant_id FROM mcp_refresh_tokens WHERE token_hash=?", (_hash(token),))
+    if refresh:
+        grant_id = refresh["grant_id"]
+    else:
+        claims = decode_mcp_access_token(token)
+        grant_id = str((claims or {}).get("gid") or "")
     with connect() as conn:
         conn.execute(
             "UPDATE mcp_refresh_tokens SET revoked_at=? WHERE token_hash=? AND revoked_at IS NULL",
             (utcnow(), _hash(token)),
         )
+        if grant_id:
+            _revoke_grant(conn, grant_id)
     return {}
 
 

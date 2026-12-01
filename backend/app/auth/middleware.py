@@ -53,6 +53,8 @@ MCP_READ_ONLY_POST_PATHS = {
     "/api/org/followups",
     "/api/simulate",
     "/api/correlate",
+    # The MCP server validates every incoming token here, read-only ones too.
+    "/api/oauth/introspect",
 }
 
 # Approvals are a person's decision. Agents (MCP OAuth tokens) and automation
