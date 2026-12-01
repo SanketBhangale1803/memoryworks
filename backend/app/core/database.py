@@ -74,6 +74,14 @@ CREATE TABLE IF NOT EXISTS sessions (
   expires_at TEXT NOT NULL, created_at TEXT NOT NULL,
   FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
 );
+CREATE TABLE IF NOT EXISTS revoked_sessions (
+  token_hash TEXT PRIMARY KEY, revoked_at TEXT NOT NULL
+);
+CREATE TRIGGER IF NOT EXISTS revoke_deleted_session AFTER DELETE ON sessions
+BEGIN
+  INSERT OR IGNORE INTO revoked_sessions(token_hash,revoked_at)
+  VALUES (OLD.token_hash,strftime('%Y-%m-%dT%H:%M:%f+00:00','now'));
+END;
 CREATE TABLE IF NOT EXISTS knowledge_items (
   id TEXT PRIMARY KEY, project_id TEXT NOT NULL, source_type TEXT NOT NULL,
   source_id TEXT NOT NULL, source_title TEXT NOT NULL, source_url TEXT NOT NULL,

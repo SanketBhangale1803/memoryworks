@@ -216,7 +216,7 @@ def test_openai_compatible_and_gemini_requests_use_current_provider_contracts(gr
     assert "temperature" not in calls[2]["json"]["generationConfig"]
 
 
-def test_oauth_state_and_sessions_survive_container_loss(graph, monkeypatch):
+def test_oauth_state_and_sessions_survive_container_loss(graph, monkeypatch, tmp_path):
     """The hosted deployment runs stateless containers over per-container SQLite.
 
     A flow row written by /start is invisible to /callback on another container,
@@ -250,11 +250,7 @@ def test_oauth_state_and_sessions_survive_container_loss(graph, monkeypatch):
 
     # Simulate the next request landing on a fresh container: no sessions row,
     # no user row, no workspace membership.
-    with connect() as conn:
-        conn.execute("DELETE FROM sessions")
-        conn.execute("DELETE FROM workspace_members")
-        conn.execute("DELETE FROM workspaces")
-        conn.execute("DELETE FROM users")
+    monkeypatch.setattr(settings, "sqlite_path", tmp_path / "fresh-container.db")
     principal = me_from_token(session["token"])
     assert principal and principal["email"] == "owner@example.com"
     assert principal["active_workspace_id"]
