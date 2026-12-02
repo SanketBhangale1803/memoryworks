@@ -695,7 +695,9 @@ class AgentSessionStore:
         self._runs: dict[str, dict[str, Any]] = {}
         self._lock = threading.Lock()
 
-    def create(self, question: str, model_id: str, workspace_id: str = "") -> str:
+    def create(
+        self, question: str, model_id: str, workspace_id: str = "", *, principal_id: str = ""
+    ) -> str:
         # Random, not the clock: two runs started in the same millisecond got
         # the same id and their steps merged into one session.
         run_id = f"agtsess_{uuid4().hex[:20]}"
@@ -703,6 +705,7 @@ class AgentSessionStore:
             self._runs[run_id] = {
                 "id": run_id,
                 "workspace_id": workspace_id,
+                "principal_id": principal_id,
                 "question": question,
                 "model": model_id,
                 "status": "running",

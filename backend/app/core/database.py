@@ -261,7 +261,7 @@ CREATE TABLE IF NOT EXISTS ingestion_jobs (
   knowledge_chunks_created INTEGER NOT NULL DEFAULT 0, graph_nodes_created INTEGER NOT NULL DEFAULT 0,
   graph_edges_created INTEGER NOT NULL DEFAULT 0, warnings_json TEXT NOT NULL DEFAULT '[]',
   error TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
-  completed_at TEXT, result_json TEXT NOT NULL DEFAULT '{}'
+  completed_at TEXT, result_json TEXT NOT NULL DEFAULT '{}', team_ids_json TEXT
 );
 CREATE TABLE IF NOT EXISTS operational_memories (
   id TEXT PRIMARY KEY, project_id TEXT NOT NULL, statement TEXT NOT NULL,
@@ -783,6 +783,8 @@ def _migrate_columns(conn: sqlite3.Connection) -> None:
     }
     if job_columns and "result_json" not in job_columns:
         conn.execute("ALTER TABLE ingestion_jobs ADD COLUMN result_json TEXT NOT NULL DEFAULT '{}'")
+    if job_columns and "team_ids_json" not in job_columns:
+        conn.execute("ALTER TABLE ingestion_jobs ADD COLUMN team_ids_json TEXT")
 
 
 @contextmanager

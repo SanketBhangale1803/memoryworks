@@ -18,6 +18,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from app.core.database import connect, new_id, row, rows, utcnow
+from app.governance.scopes import ScopeService
 
 logger = logging.getLogger(__name__)
 
@@ -92,6 +93,7 @@ class WatchService:
         return {
             "id": record["id"],
             "name": record["name"],
+            "created_by": record["created_by"],
             "space_ids": _decode(record.get("space_ids_json"), []),
             "checks": _decode(record.get("checks_json"), []),
             "interval_seconds": record.get("interval_seconds", 900),
@@ -116,12 +118,50 @@ class WatchService:
             "created_at": record.get("created_at"),
         }
 
-    def list(self, workspace_id: str) -> list[dict]:
+    @staticmethod
+    def _visibility_sql(
+        visible_project_ids: set[str] | None, allowed_team_ids: list[str] | None
+    ) -> tuple[str, tuple]:
+        scopes = ScopeService()
+        project_sql, project_params = scopes.ids_sql("watch_space.value", visible_project_ids)
+        sources_sql, source_params = scopes.project_sources_visibility_sql(
+            "watch_space.value", allowed_team_ids
+        )
+        return (
+            f"NOT EXISTS (SELECT 1 FROM json_each(space_ids_json) watch_space "
+            f"WHERE NOT {project_sql} OR NOT {sources_sql})",
+            (*project_params, *source_params),
+        )
+
+    def get_visible(
+        self,
+        watch_id: str,
+        workspace_id: str,
+        visible_project_ids: set[str],
+        allowed_team_ids: list[str] | None,
+    ) -> dict:
+        predicate, params = self._visibility_sql(visible_project_ids, allowed_team_ids)
+        record = row(
+            f"SELECT * FROM org_watches WHERE id=? AND workspace_id=? AND {predicate}",
+            (watch_id, workspace_id, *params),
+        )
+        if not record:
+            raise LookupError("Watch not found")
+        return self.public(record)
+
+    def list(
+        self,
+        workspace_id: str,
+        *,
+        visible_project_ids: set[str] | None = None,
+        allowed_team_ids: list[str] | None = None,
+    ) -> list[dict]:
+        predicate, params = self._visibility_sql(visible_project_ids, allowed_team_ids)
         return [
             self.public(record)
             for record in rows(
-                "SELECT * FROM org_watches WHERE workspace_id=? ORDER BY created_at DESC LIMIT 25",
-                (workspace_id,),
+                f"SELECT * FROM org_watches WHERE workspace_id=? AND {predicate} ORDER BY created_at DESC LIMIT 25",
+                (workspace_id, *params),
             )
         ]
 

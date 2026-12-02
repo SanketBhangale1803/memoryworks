@@ -7,6 +7,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from app.core.database import connect, decode, new_id, row, rows, utcnow
+from app.governance.scopes import ScopeService
 from app.graph.base import GraphStore
 
 
@@ -245,18 +246,20 @@ class CompanyBrainService:
             )
         return payload
 
-    def list_revisions(self, project_id: str, source_id: str = "") -> list[dict[str, Any]]:
-        if source_id:
-            records = rows(
-                "SELECT * FROM source_revisions WHERE project_id=? AND source_id=? ORDER BY version DESC",
-                (project_id, source_id),
+    def list_revisions(
+        self, project_id: str, source_id: str = "", allowed_team_ids: list[str] | None = None
+    ) -> list[dict[str, Any]]:
+        predicate, params = ScopeService().source_visibility_sql(
+            "r.project_id", "r.source_id", allowed_team_ids
+        )
+        return [
+            decode(item)
+            for item in rows(
+                f"SELECT * FROM source_revisions r WHERE project_id=? AND (?='' OR source_id=?) AND {predicate} "
+                "ORDER BY version DESC, created_at DESC",
+                (project_id, source_id, source_id, *params),
             )
-        else:
-            records = rows(
-                "SELECT * FROM source_revisions WHERE project_id=? ORDER BY created_at DESC",
-                (project_id,),
-            )
-        return [decode(item) for item in records]
+        ]
 
     def list_change_sets(self, project_id: str, limit: int = 200) -> list[dict[str, Any]]:
         return [
@@ -372,6 +375,28 @@ class CompanyBrainService:
         memory_ids: list[str],
         context_envelope_id: str = "",
     ) -> dict[str, Any]:
+        for memory_id in memory_ids:
+            if not row(
+                "SELECT id FROM memory_units WHERE id=? AND project_id=?", (memory_id, project_id)
+            ):
+                raise ValueError("Artifact references memory outside its project")
+        for source_id in source_ids:
+            projects = {
+                item["project_id"]
+                for item in rows(
+                    "SELECT project_id FROM knowledge_items WHERE source_id=? "
+                    "UNION SELECT project_id FROM source_revisions WHERE source_id=? "
+                    "UNION SELECT project_id FROM source_scopes WHERE source_id=?",
+                    (source_id, source_id, source_id),
+                )
+            }
+            if projects and project_id not in projects:
+                raise ValueError("Artifact references a source outside its project")
+        if context_envelope_id and not row(
+            "SELECT id FROM context_envelopes WHERE id=? AND project_id=?",
+            (context_envelope_id, project_id),
+        ):
+            raise ValueError("Artifact references context outside its project")
         existing = row(
             "SELECT * FROM artifacts WHERE project_id=? AND artifact_type=? AND name=?",
             (project_id, artifact_type, name),

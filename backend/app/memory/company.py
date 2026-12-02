@@ -194,6 +194,11 @@ class CompanyMemoryService:
         if kind:
             clauses.append("type=?")
             params.append(kind)
+        predicate, scope_params = self.scopes.memory_visibility_sql(
+            "memory_units", allowed_team_ids
+        )
+        clauses.append(predicate)
+        params.extend(scope_params)
         where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
         records = [
             decode(item)
@@ -202,14 +207,7 @@ class CompanyMemoryService:
                 (*params, limit),
             )
         ]
-        if not project_id:
-            return records
-        visible_ids = self.scopes.visible_memory_ids(project_id, allowed_team_ids)
-        return (
-            records
-            if visible_ids is None
-            else [item for item in records if item["id"] in visible_ids]
-        )
+        return records
 
     def get(self, memory_id: str) -> dict[str, Any] | None:
         item = row("SELECT * FROM memory_units WHERE id=?", (memory_id,))

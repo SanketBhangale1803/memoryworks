@@ -28,10 +28,14 @@ from app.webmcp_agent import WebMCPAgentRunner
 
 from .routes import (
     _authenticate,
+    _authorize_agent_session,
     _authorize_project_for_principal,
     _authorize_workspace,
     _authorized_space_ids,
     _memory_search_core,
+    _principal_team_ids,
+    _require_memory_write,
+    _visible_project_ids,
     audit,
     company_memory,
     ingestion,
@@ -45,6 +49,12 @@ org_sessions = OrgAgentSessionStore()
 # Same loop the browser-tool agent uses; only the catalog differs, so a question
 # typed into the console is answered by a model choosing tools, not by a script.
 org_agent = WebMCPAgentRunner(catalog=org_tool_catalog, guided=org_guided_decider)
+
+
+def _scoped_orgops(principal: dict) -> OrgOpsService:
+    return OrgOpsService(
+        company_memory, _principal_team_ids(principal), _visible_project_ids(principal)
+    )
 
 
 def _spaces(principal: dict, requested: str = "") -> list[str]:
@@ -111,7 +121,7 @@ class WatchRequest(BaseModel):
 @org_router.get("/spaces")
 def list_spaces(authorization: str | None = Header(default=None)):
     principal = _authenticate(authorization)
-    spaces = orgops.list_spaces(_spaces(principal))
+    spaces = _scoped_orgops(principal).list_spaces(_spaces(principal))
     return {"count": len(spaces), "spaces": spaces}
 
 
@@ -120,7 +130,7 @@ def get_space(space_id: str, authorization: str | None = Header(default=None)):
     principal = _authenticate(authorization)
     _authorize_project_for_principal(principal, space_id)
     try:
-        return orgops.get_space(space_id)
+        return _scoped_orgops(principal).get_space(space_id)
     except LookupError as exc:
         raise HTTPException(404, str(exc)) from exc
 
@@ -159,7 +169,9 @@ def recent_changes(
     authorization: str | None = Header(default=None),
 ):
     principal = _authenticate(authorization)
-    return orgops.get_recent_changes(_spaces(principal, space_ids), since=since, limit=limit)
+    return _scoped_orgops(principal).get_recent_changes(
+        _spaces(principal, space_ids), since=since, limit=limit
+    )
 
 
 @org_router.get("/decisions")
@@ -171,7 +183,7 @@ def decisions(
     authorization: str | None = Header(default=None),
 ):
     principal = _authenticate(authorization)
-    return orgops.get_decisions(
+    return _scoped_orgops(principal).get_decisions(
         _spaces(principal, space_ids), status=status, since=since, limit=limit
     )
 
@@ -185,7 +197,7 @@ def tasks(
     authorization: str | None = Header(default=None),
 ):
     principal = _authenticate(authorization)
-    return orgops.get_open_tasks(
+    return _scoped_orgops(principal).get_open_tasks(
         _spaces(principal, space_ids), assignee=assignee, priority=priority, status=status
     )
 
@@ -197,7 +209,10 @@ def task_dependencies(task_id: str, authorization: str | None = Header(default=N
     if not record:
         raise HTTPException(404, "Task not found")
     _authorize_project_for_principal(principal, record["project_id"])
-    return orgops.get_task_dependencies(task_id)
+    try:
+        return _scoped_orgops(principal).get_task_dependencies(task_id)
+    except LookupError as exc:
+        raise HTTPException(404, str(exc)) from exc
 
 
 @org_router.get("/people")
@@ -208,7 +223,7 @@ def people(
     authorization: str | None = Header(default=None),
 ):
     principal = _authenticate(authorization)
-    return orgops.get_people_context(
+    return _scoped_orgops(principal).get_people_context(
         principal.get("active_workspace_id", ""),
         _spaces(principal, space_ids),
         person_id=person_id,
@@ -220,7 +235,7 @@ def people(
 def owner(object_id: str, authorization: str | None = Header(default=None)):
     principal = _authenticate(authorization)
     try:
-        return orgops.get_owner(_spaces(principal), object_id)
+        return _scoped_orgops(principal).get_owner(_spaces(principal), object_id)
     except LookupError as exc:
         raise HTTPException(404, str(exc)) from exc
 
@@ -232,7 +247,7 @@ def project_context(
     authorization: str | None = Header(default=None),
 ):
     principal = _authenticate(authorization)
-    return orgops.get_project_context(
+    return _scoped_orgops(principal).get_project_context(
         _spaces(principal, space_ids), primary_space_id=primary_space_id
     )
 
@@ -244,7 +259,10 @@ def provenance(memory_id: str, authorization: str | None = Header(default=None))
     if not unit:
         raise HTTPException(404, "Memory not found")
     _authorize_project_for_principal(principal, unit["project_id"])
-    return orgops.get_provenance(memory_id)
+    try:
+        return _scoped_orgops(principal).get_provenance(memory_id)
+    except LookupError as exc:
+        raise HTTPException(404, str(exc)) from exc
 
 
 @org_router.get("/reasoning-chain")
@@ -256,19 +274,19 @@ def reasoning_chain(
     principal = _authenticate(authorization)
     if not topic.strip():
         raise HTTPException(400, "topic is required")
-    return orgops.get_reasoning_chain(_spaces(principal, space_ids), topic)
+    return _scoped_orgops(principal).get_reasoning_chain(_spaces(principal, space_ids), topic)
 
 
 @org_router.get("/dependency-graph")
 def dependency_graph(space_ids: str = "", authorization: str | None = Header(default=None)):
     principal = _authenticate(authorization)
-    return orgops.get_dependency_graph(_spaces(principal, space_ids))
+    return _scoped_orgops(principal).get_dependency_graph(_spaces(principal, space_ids))
 
 
 @org_router.get("/blockers")
 def blockers(space_ids: str = "", authorization: str | None = Header(default=None)):
     principal = _authenticate(authorization)
-    return orgops.find_blockers(_spaces(principal, space_ids))
+    return _scoped_orgops(principal).find_blockers(_spaces(principal, space_ids))
 
 
 @org_router.get("/conflicts")
@@ -276,7 +294,7 @@ def conflicts(
     space_ids: str = "", topic: str = "", authorization: str | None = Header(default=None)
 ):
     principal = _authenticate(authorization)
-    return orgops.find_conflicts(_spaces(principal, space_ids), topic=topic)
+    return _scoped_orgops(principal).find_conflicts(_spaces(principal, space_ids), topic=topic)
 
 
 @org_router.get("/stale")
@@ -287,7 +305,7 @@ def stale(
     authorization: str | None = Header(default=None),
 ):
     principal = _authenticate(authorization)
-    return orgops.find_stale_information(
+    return _scoped_orgops(principal).find_stale_information(
         _spaces(principal, space_ids), topic=topic, max_age_days=max_age_days
     )
 
@@ -295,7 +313,7 @@ def stale(
 @org_router.get("/readiness")
 def readiness(space_ids: str = "", authorization: str | None = Header(default=None)):
     principal = _authenticate(authorization)
-    return orgops.get_readiness(_spaces(principal, space_ids))
+    return _scoped_orgops(principal).get_readiness(_spaces(principal, space_ids))
 
 
 # ------------------------------------------------------------ gated writes
@@ -340,7 +358,9 @@ def propose_plan(request: PlanRequest, authorization: str | None = Header(defaul
 @org_router.get("/plans")
 def list_plans(status: str = "", authorization: str | None = Header(default=None)):
     principal = _authenticate(authorization)
-    plans = orgops.list_plans(principal.get("active_workspace_id", ""), status=status)
+    plans = _scoped_orgops(principal).list_plans(
+        principal.get("active_workspace_id", ""), status=status
+    )
     return {"count": len(plans), "plans": plans}
 
 
@@ -406,7 +426,11 @@ def seed_scenario(request: SeedRequest, authorization: str | None = Header(defau
 @org_router.get("/watches")
 def list_watches(authorization: str | None = Header(default=None)):
     principal = _authenticate(authorization)
-    items = watches.list(principal.get("active_workspace_id", ""))
+    items = watches.list(
+        principal.get("active_workspace_id", ""),
+        visible_project_ids=_visible_project_ids(principal),
+        allowed_team_ids=_principal_team_ids(principal),
+    )
     return {"count": len(items), "watches": items}
 
 
@@ -441,7 +465,12 @@ def create_watch(request: WatchRequest, authorization: str | None = Header(defau
 def run_watch(watch_id: str, authorization: str | None = Header(default=None)):
     principal = _authorize_workspace(authorization)
     try:
-        watch = watches.get(watch_id)
+        watch = watches.get_visible(
+            watch_id,
+            principal["active_workspace_id"],
+            _visible_project_ids(principal),
+            _principal_team_ids(principal),
+        )
     except LookupError as exc:
         raise HTTPException(404, str(exc)) from exc
     # A watch reads only spaces the caller can already reach.
@@ -454,7 +483,21 @@ def resolve_finding(
     watch_id: str, finding_id: str, authorization: str | None = Header(default=None)
 ):
     principal = _authorize_workspace(authorization)
+    _require_memory_write(principal)
     try:
+        watch = watches.get_visible(
+            watch_id,
+            principal["active_workspace_id"],
+            _visible_project_ids(principal),
+            _principal_team_ids(principal),
+        )
+        record = row(
+            "SELECT id FROM org_watch_findings WHERE id=? AND watch_id=? AND workspace_id=?",
+            (finding_id, watch_id, principal["active_workspace_id"]),
+        )
+        if not record:
+            raise LookupError("Finding not found")
+        _spaces(principal, ",".join(watch["space_ids"]))
         return watches.resolve_finding(finding_id, principal["active_workspace_id"])
     except LookupError as exc:
         raise HTTPException(404, str(exc)) from exc
@@ -498,7 +541,7 @@ def _org_executor(principal: dict, space_ids: list[str]):
             origin="console",
         )
 
-    return build_org_executor(orgops, resolve, search, propose)
+    return build_org_executor(_scoped_orgops(principal), resolve, search, propose)
 
 
 def _run_org_session(
@@ -518,7 +561,7 @@ def _run_org_session(
                 exec_tool=_org_executor(principal, space_ids),
                 list_spaces=lambda _: [
                     {"project_id": space["id"], "name": space["name"]}
-                    for space in orgops.list_spaces(space_ids)
+                    for space in _scoped_orgops(principal).list_spaces(space_ids)
                 ],
                 on_step=on_step,
             )
@@ -555,7 +598,10 @@ def ask_org(request: AskRequest, authorization: str | None = Header(default=None
         raise HTTPException(400, "No authorized spaces to search")
     model = configured_model(request.model or None)
     run_id = org_sessions.create(
-        request.question, model.id if model else "", principal.get("active_workspace_id", "")
+        request.question,
+        model.id if model else "",
+        principal.get("active_workspace_id", ""),
+        principal_id=str(principal["id"]),
     )
     audit.record(
         "org.agent_session.started",
@@ -585,6 +631,7 @@ def org_session(run_id: str, authorization: str | None = Header(default=None)):
     record = org_sessions.get(run_id, principal.get("active_workspace_id", ""))
     if not record:
         raise HTTPException(404, "Session not found")
+    _authorize_agent_session(principal, record)
     return record
 
 
@@ -603,7 +650,10 @@ def ask_org_stream(request: AskRequest, authorization: str | None = Header(defau
         raise HTTPException(400, "No authorized spaces to search")
     model = configured_model(request.model or None)
     run_id = org_sessions.create(
-        request.question, model.id if model else "", principal.get("active_workspace_id", "")
+        request.question,
+        model.id if model else "",
+        principal.get("active_workspace_id", ""),
+        principal_id=str(principal["id"]),
     )
     audit.record(
         "org.agent_session.started",
@@ -632,7 +682,7 @@ def ask_org_stream(request: AskRequest, authorization: str | None = Header(defau
                     exec_tool=_org_executor(principal, space_ids),
                     list_spaces=lambda _: [
                         {"project_id": space["id"], "name": space["name"]}
-                        for space in orgops.list_spaces(space_ids)
+                        for space in _scoped_orgops(principal).list_spaces(space_ids)
                     ],
                     on_step=on_step,
                 )
@@ -757,7 +807,7 @@ def org_followups(request: FollowupsRequest, authorization: str | None = Header(
         if isinstance(raw, list):
             suggestions = [str(item).strip()[:80] for item in raw if str(item).strip()][:3]
     if len(suggestions) < 3:
-        fallback = _deterministic_followups(space_ids, request.question)
+        fallback = _deterministic_followups(space_ids, request.question, principal)
         for item in fallback:
             if item not in suggestions:
                 suggestions.append(item)
@@ -766,26 +816,26 @@ def org_followups(request: FollowupsRequest, authorization: str | None = Header(
     return {"suggestions": suggestions, "source": "model" if result else "workspace"}
 
 
-def _deterministic_followups(space_ids: list[str], question: str) -> list[str]:
+def _deterministic_followups(space_ids: list[str], question: str, principal: dict) -> list[str]:
     """Follow-ups derived from the workspace's own state, not a script."""
     ideas: list[str] = []
-    conflicts = orgops.find_conflicts(space_ids).get("conflicts", [])
+    conflicts = _scoped_orgops(principal).find_conflicts(space_ids).get("conflicts", [])
     if conflicts:
         task_title = conflicts[0]["task"]["title"]
         ideas.append(f"Reconcile “{task_title}”")
         ideas.append(f"Who owns “{task_title}”?")
-    blockers = orgops.find_blockers(space_ids).get("blockers", [])
+    blockers = _scoped_orgops(principal).find_blockers(space_ids).get("blockers", [])
     if blockers:
         blocker = blockers[0]["task"]
         ideas.append(f"What unblocks “{blocker['title']}”?")
         if blocker.get("owner"):
             ideas.append(f"What is {blocker['owner']} waiting on?")
-    readiness = orgops.get_readiness(space_ids)
+    readiness = _scoped_orgops(principal).get_readiness(space_ids)
     if readiness.get("outstanding"):
         ideas.append("Are we ready to launch yet?")
     # People come from workspace membership; with no workspace bound here the
     # people branch simply contributes nothing.
-    people = orgops.get_people_context("", space_ids).get("people", [])
+    people = _scoped_orgops(principal).get_people_context("", space_ids).get("people", [])
     if people:
         owner = people[0]
         if owner.get("open_tasks"):
