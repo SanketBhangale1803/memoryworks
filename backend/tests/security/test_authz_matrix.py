@@ -45,16 +45,15 @@ from app.governance.scopes import ScopeService
 from app.main import app
 from app.outcomes import record_context
 from app.outcomes.ledger import record_action, record_outcome
+from tests.route_inventory import all_routes
 
 ROOT = Path(__file__).resolve().parents[3]
 EVIDENCE = ROOT / "data/harness-runs/worker1-authz-audit/evidence"
 MODULES = {"app.api.routes", "app.api.org_routes", "app.auth.mcp_oauth"}
-APP = app
-while not hasattr(APP, "routes"):
-    APP = APP.app
-ROUTES = tuple(
-    r for r in APP.routes if isinstance(r, APIRoute) and r.endpoint.__module__ in MODULES
-)
+# FastAPI 0.13x+ keeps included routers' routes off app.routes; the shared
+# inventory flattens them so no route is silently skipped.
+API_ROUTES = tuple(r for r in all_routes(app) if isinstance(r, APIRoute))
+ROUTES = tuple(r for r in API_ROUTES if r.endpoint.__module__ in MODULES)
 CASES = (
     "none",
     "b_session",
@@ -634,6 +633,11 @@ def audit_state(graph, monkeypatch, request):
     }
 
 
+def _annotation(field: Any) -> Any:
+    # FastAPI's ModelField dropped .type_/.required; FieldInfo has both forms.
+    return field.field_info.annotation
+
+
 def _value(name: str, state: dict, annotation: Any = str):
     a = state["a"]
     fixed = {
@@ -761,9 +765,9 @@ def _request_spec(route: APIRoute, state: dict) -> dict:
         path_values["memory_id"] = a["legacy_memory_id"]
     path = route.path.format(**path_values)
     query = {
-        p.name: _value(p.name, state, p.type_)
+        p.name: _value(p.name, state, _annotation(p))
         for p in route.dependant.query_params
-        if p.required
+        if p.field_info.is_required()
         or p.name
         in {
             "project_id",
@@ -788,10 +792,14 @@ def _request_spec(route: APIRoute, state: dict) -> dict:
     if route.dependant.body_params:
         fields = route.dependant.body_params
         field = fields[0]
-        if inspect.isclass(field.type_) and issubclass(field.type_, BaseModel):
-            body = _value("request", state, field.type_)
+        if inspect.isclass(_annotation(field)) and issubclass(_annotation(field), BaseModel):
+            body = _value("request", state, _annotation(field))
         else:
-            form = {p.name: str(_value(p.name, state, p.type_)) for p in fields if p.name != "file"}
+            form = {
+                p.name: str(_value(p.name, state, _annotation(p)))
+                for p in fields
+                if p.name != "file"
+            }
             if any(p.name == "file" for p in fields):
                 files = {"file": ("audit.txt", b"AUDIT_WRITE_PROBE", "text/plain")}
     if route.name == "dynamic_client_registration":
@@ -981,9 +989,7 @@ def test_inventory_includes_every_scoped_route():
         "app.auth.mcp_oauth": 8,
     }
 
-    assert {r.endpoint.__module__ for r in APP.routes if isinstance(r, APIRoute)} == MODULES | {
-        "app.main"
-    }
+    assert {r.endpoint.__module__ for r in API_ROUTES} == MODULES | {"app.main"}
     assert any(
         r.path == "/api/workspaces/{workspace_id}/members/{user_id}" and r.methods == {"DELETE"}
         for r in ROUTES
