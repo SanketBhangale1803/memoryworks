@@ -451,17 +451,9 @@ def _security_trim_graph_summary(project_id: str, principal: dict) -> dict:
 
 def _visible_project_ids(principal: dict) -> set[str] | None:
     """Return projects visible to the caller's active workspace."""
-    linked = {
-        item["project_id"]
-        for item in rows(
-            "SELECT project_id FROM workspace_projects WHERE workspace_id=?",
-            (principal["active_workspace_id"],),
-        )
-    }
-    team_ids = _principal_team_ids(principal)
-    if team_ids is None:
-        return linked
-    return {project_id for project_id in linked if scopes.can_access_project(project_id, team_ids)}
+    return scopes.visible_project_ids(
+        principal["active_workspace_id"], _principal_team_ids(principal)
+    )
 
 
 @router.get("/health")
@@ -1708,7 +1700,10 @@ def ingest_github(
         if running:
             return {"job_id": running["id"], "status": "running"}
     job_id = _create_job(
-        source="github", source_ref=request.repo_url_or_path, workspace_id=workspace_id
+        source="github",
+        source_ref=request.repo_url_or_path,
+        workspace_id=workspace_id,
+        team_ids=team_ids,
     )
     if request.background:
         background_jobs.enqueue(
@@ -1818,7 +1813,7 @@ def ingest_upload(
 ):
     principal = _authorize_project(request.project_id, authorization, write=True)
     team_ids = _validate_team_scope(principal, request.team_ids)
-    job_id = _create_job("upload", request.title, project_id=request.project_id)
+    job_id = _create_job("upload", request.title, project_id=request.project_id, team_ids=team_ids)
     if request.background:
         background_jobs.enqueue(
             "source.ingest",
@@ -1929,7 +1924,7 @@ def ingest_website(request: WebIngestRequest, authorization: str | None = Header
     """
     principal = _authorize_project(request.project_id, authorization, write=True)
     team_ids = _validate_team_scope(principal, request.team_ids)
-    job_id = _create_job("website", request.url, project_id=request.project_id)
+    job_id = _create_job("website", request.url, project_id=request.project_id, team_ids=team_ids)
     try:
         document, fetch_metadata = fetch_web_document(request.url)
         result = ingestion.ingest_item(
@@ -1971,7 +1966,9 @@ def ingest_slack(
 ):
     principal = _authorize_project(request.project_id, authorization, write=True)
     team_ids = _validate_team_scope(principal, request.team_ids)
-    job_id = _create_job("slack", request.channel_id, project_id=request.project_id)
+    job_id = _create_job(
+        "slack", request.channel_id, project_id=request.project_id, team_ids=team_ids
+    )
     if request.background:
         background_jobs.enqueue(
             "source.ingest",
@@ -2192,22 +2189,17 @@ def _start_chat_drive_import(
 def ingest_jobs(project_id: str | None = None, authorization: str | None = Header(default=None)):
     principal = _authorize_workspace(authorization)
     if project_id:
-        _authorize_project(project_id, authorization)
-        return [
-            decode(item)
-            for item in rows(
-                "SELECT * FROM ingestion_jobs WHERE project_id=? ORDER BY created_at DESC",
-                (project_id,),
-            )
-        ]
+        _authorize_project_for_principal(principal, project_id)
+    predicate, params = scopes.ids_sql("j.project_id", _visible_project_ids(principal))
+    source_sql, source_params = scopes.ingestion_job_visibility_sql(_principal_team_ids(principal))
     return [
         decode(item)
         for item in rows(
-            """SELECT DISTINCT j.* FROM ingestion_jobs j
-            LEFT JOIN workspace_projects wp ON wp.project_id=j.project_id
-            WHERE j.workspace_id=? OR wp.workspace_id=?
-            ORDER BY j.created_at DESC LIMIT 200""",
-            (principal["active_workspace_id"], principal["active_workspace_id"]),
+            f"SELECT j.* FROM ingestion_jobs j WHERE ({predicate} OR "
+            f"(j.project_id IS NULL AND j.workspace_id=?)) AND {source_sql} "
+            "AND (? IS NULL OR j.project_id=?) "
+            "ORDER BY j.created_at DESC LIMIT 200",
+            (*params, principal["active_workspace_id"], *source_params, project_id, project_id),
         )
     ]
 
@@ -2222,6 +2214,13 @@ def ingest_job(job_id: str, authorization: str | None = Header(default=None)):
         if not item.get("project_id"):
             raise HTTPException(404, "Ingestion job not found")
         _authorize_project(item["project_id"], authorization)
+    if item.get("project_id"):
+        _authorize_project_for_principal(principal, item["project_id"])
+    source_sql, source_params = scopes.ingestion_job_visibility_sql(_principal_team_ids(principal))
+    if not row(
+        f"SELECT id FROM ingestion_jobs j WHERE id=? AND {source_sql}", (job_id, *source_params)
+    ):
+        raise HTTPException(404, "Ingestion job not found")
     return decode(item)
 
 
@@ -2429,6 +2428,7 @@ def execution_run(run_id: str, authorization: str | None = Header(default=None))
     run = get_execution_run(run_id)
     if not run or run.get("workspace_id") != principal["active_workspace_id"]:
         raise HTTPException(404, "Execution run not found")
+    _authorize_project_for_principal(principal, run["project_id"])
     return run
 
 
@@ -2442,7 +2442,12 @@ def execution_runs(
     if project_id:
         _authorize_project(project_id, authorization)
     return {
-        "runs": list_execution_runs(principal["active_workspace_id"], project_id, limit),
+        "runs": list_execution_runs(
+            principal["active_workspace_id"],
+            project_id,
+            limit,
+            visible_project_ids=_visible_project_ids(principal),
+        ),
         "executors": available_executors(),
     }
 
@@ -2459,7 +2464,11 @@ def learned_skills(
     if project_id:
         _authorize_project(project_id, authorization)
     items = list_learned_skills(
-        principal["active_workspace_id"], project_id=project_id, status=status, limit=limit
+        principal["active_workspace_id"],
+        project_id=project_id,
+        status=status,
+        limit=limit,
+        visible_project_ids=_visible_project_ids(principal),
     )
     return {
         "skills": items,
@@ -2480,7 +2489,29 @@ def retire_learned_skill(
     skill = get_learned_skill(skill_id)
     if not skill or skill.get("workspace_id") != principal["active_workspace_id"]:
         raise HTTPException(404, "Skill not found")
+    _authorize_project_for_principal(principal, skill["project_id"], write=True)
     return retire_learned_skill_record(skill_id, reason or "Retired by a reviewer.")
+
+
+def _authorize_context_event(
+    principal: dict, event_id: str, *, missing: str = "Unknown context event"
+) -> None:
+    item = row(
+        "SELECT * FROM context_events WHERE id=? AND workspace_id=?",
+        (event_id, principal["active_workspace_id"]),
+    )
+    if not item:
+        raise HTTPException(404, missing)
+    _authorize_project_for_principal(principal, item["project_id"], write=True)
+    team_ids = _principal_team_ids(principal)
+    source_ids = set(json.loads(item["source_ids_json"] or "[]"))
+    if source_ids - scopes.visible_source_ids(item["project_id"], source_ids, team_ids):
+        raise HTTPException(403, "Context contains evidence restricted to another team")
+    predicate, params = scopes.memory_references_sql("e.evidence_ids_json", team_ids)
+    if not row(
+        f"SELECT id FROM context_events e WHERE e.id=? AND {predicate}", (event_id, *params)
+    ):
+        raise HTTPException(403, "Context contains memory restricted to another team")
 
 
 @router.post("/outcomes/actions")
@@ -2490,6 +2521,7 @@ def record_context_action(
 ):
     """Log what was done with a served context — the second leg of the loop."""
     principal = _authorize_workspace(authorization)
+    _authorize_context_event(principal, request.context_event_id)
     try:
         return record_action(
             context_event_id=request.context_event_id,
@@ -2511,6 +2543,7 @@ def record_context_outcome(
 ):
     """Log whether the action worked — the leg that turns the log into a label."""
     principal = _authorize_workspace(authorization)
+    _authorize_context_event(principal, request.context_event_id)
     try:
         return record_outcome(
             context_event_id=request.context_event_id,
@@ -2535,7 +2568,12 @@ def outcome_loop_stats(
     principal = _authorize_workspace(authorization)
     if project_id:
         _authorize_project(project_id, authorization)
-    return outcome_stats(principal["active_workspace_id"], project_id)
+    return outcome_stats(
+        principal["active_workspace_id"],
+        project_id,
+        visible_project_ids=_visible_project_ids(principal),
+        allowed_team_ids=_principal_team_ids(principal),
+    )
 
 
 @router.get("/outcomes/export")
@@ -2558,6 +2596,8 @@ def outcome_training_export(
         project_id=project_id,
         labelled_only=labelled_only,
         limit=limit,
+        visible_project_ids=_visible_project_ids(principal),
+        allowed_team_ids=_principal_team_ids(principal),
     )
     return {"records": records, "count": len(records)}
 
@@ -2688,6 +2728,7 @@ def record_briefing_outcome(
     approval while proposing a memory does.
     """
     principal = _authorize_workspace(authorization)
+    _authorize_context_event(principal, request.briefing_id, missing="Unknown briefing")
     workspace_id = principal["active_workspace_id"]
     try:
         action, outcome = record_action_outcome(
@@ -2785,17 +2826,16 @@ def list_memory_work(
     limit: int = Query(100, ge=1, le=500),
     authorization: str | None = Header(default=None),
 ):
-    if project_id:
-        _authorize_project(project_id, authorization)
-        return memory_work.list(project_id, limit)
     principal = _authorize_workspace(authorization)
-    visible = _visible_project_ids(principal) or set()
-    return [
-        item
-        for item in memory_work.list(limit=limit)
-        if item.get("project_id") in visible
-        and item.get("workspace_id") == principal["active_workspace_id"]
-    ]
+    if project_id:
+        _authorize_project_for_principal(principal, project_id)
+    return memory_work.list(
+        project_id or None,
+        limit,
+        workspace_id=principal["active_workspace_id"],
+        visible_project_ids=_visible_project_ids(principal),
+        allowed_team_ids=_principal_team_ids(principal),
+    )
 
 
 def _authorize_memory_work(work_id: str, authorization: str | None, *, write: bool = False):
@@ -3254,7 +3294,7 @@ def memory_source_revisions(
         visible = scopes.visible_source_ids(project_id, {source_id}, _principal_team_ids(principal))
         if source_id not in visible:
             raise HTTPException(404, "Source not found")
-    return company_brain.list_revisions(project_id, source_id)
+    return company_brain.list_revisions(project_id, source_id, _principal_team_ids(principal))
 
 
 @router.get("/memory/change-sets")
@@ -3287,15 +3327,18 @@ def save_memory_artifact(
     )
     if not set(request.source_ids).issubset(visible_sources):
         raise HTTPException(403, "Artifact references a source outside the authorized scope")
-    return company_brain.save_artifact(
-        request.project_id,
-        request.name,
-        request.artifact_type,
-        request.content,
-        request.source_ids,
-        request.memory_ids,
-        request.context_envelope_id,
-    )
+    try:
+        return company_brain.save_artifact(
+            request.project_id,
+            request.name,
+            request.artifact_type,
+            request.content,
+            request.source_ids,
+            request.memory_ids,
+            request.context_envelope_id,
+        )
+    except ValueError as exc:
+        raise HTTPException(403, str(exc)) from exc
 
 
 @router.get("/memory/artifacts")
@@ -4424,7 +4467,10 @@ def start_agent_session(
     principal = _authenticate(authorization)
     model = configured_model(request.model or None)
     run_id = agent_sessions.create(
-        request.question, model.id if model else "", principal.get("active_workspace_id", "")
+        request.question,
+        model.id if model else "",
+        principal.get("active_workspace_id", ""),
+        principal_id=str(principal["id"]),
     )
     audit.record(
         "webmcp.agent_session.started",
@@ -4442,12 +4488,20 @@ def start_agent_session(
     return agent_sessions.get(run_id, principal.get("active_workspace_id", ""))
 
 
+def _authorize_agent_session(principal: dict, record: dict) -> None:
+    if principal["role"] not in {"owner", "admin"} and record.get("principal_id") != str(
+        principal["id"]
+    ):
+        raise HTTPException(403, "Agent session belongs to another principal")
+
+
 @router.get("/webmcp/agent-sessions/{run_id}")
 def agent_session(run_id: str, authorization: str | None = Header(default=None)):
     principal = _authenticate(authorization)
     record = agent_sessions.get(run_id, principal.get("active_workspace_id", ""))
     if not record:
         raise HTTPException(404, "Agent session not found")
+    _authorize_agent_session(principal, record)
     return record
 
 
@@ -4874,6 +4928,7 @@ def _create_job(
     source_ref: str,
     project_id: str | None = None,
     workspace_id: str | None = None,
+    team_ids: list[str] | None = None,
 ) -> str:
     job_id = new_id("job")
     now = utcnow()
@@ -4882,10 +4937,19 @@ def _create_job(
             """
             INSERT INTO ingestion_jobs
             (id, project_id, workspace_id, source, source_ref, status, progress,
-             warnings_json, created_at, updated_at)
-            VALUES (?,?,?,?,?,'running',5,'[]',?,?)
+             warnings_json, created_at, updated_at, team_ids_json)
+            VALUES (?,?,?,?,?,'running',5,'[]',?,?,?)
             """,
-            (job_id, project_id, workspace_id, source, source_ref, now, now),
+            (
+                job_id,
+                project_id,
+                workspace_id,
+                source,
+                source_ref,
+                now,
+                now,
+                json.dumps(team_ids) if team_ids is not None else None,
+            ),
         )
     audit.record(
         "ingestion.job_started",

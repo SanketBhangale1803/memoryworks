@@ -18,7 +18,8 @@ from collections.abc import Iterable
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from app.core.database import connect, new_id, row, rows, utcnow
+from app.core.database import connect, decode, new_id, row, rows, utcnow
+from app.governance.scopes import ScopeService
 
 # Statuses a task can hold. `blocked` is distinct from `open`: it means something
 # else must finish first, which is what makes a dependency graph worth walking.
@@ -121,8 +122,16 @@ class OrgOpsService:
     space its caller cannot see.
     """
 
-    def __init__(self, company_memory: Any):
+    def __init__(
+        self,
+        company_memory: Any,
+        allowed_team_ids: list[str] | None = None,
+        visible_project_ids: set[str] | None = None,
+    ):
         self.memory = company_memory
+        self.allowed_team_ids = allowed_team_ids
+        self.visible_project_ids = visible_project_ids
+        self.scopes = ScopeService()
         self._space_names: dict[str, str] = {}
 
     # ---------------------------------------------------------------- spaces
@@ -254,12 +263,13 @@ class OrgOpsService:
                 "WHERE to_memory_id=? AND relationship IN ('UPDATES','CONTRADICTS')",
                 (memory_id,),
             )
+            if self._get_memory(record["from_memory_id"])
         ]
 
     # ------------------------------------------------------------ provenance
 
     def get_provenance(self, memory_id: str) -> dict:
-        unit = self.memory.get(memory_id)
+        unit = self._get_memory(memory_id)
         if not unit:
             raise LookupError("Memory not found")
         source_ids = unit.get("source_ids") or []
@@ -297,8 +307,9 @@ class OrgOpsService:
                 (memory_id, memory_id),
             )
         ]
+        relations = [relation for relation in relations if self._get_memory(relation["target_id"])]
         for relation in relations:
-            target = self.memory.get(relation["target_id"])
+            target = self._get_memory(relation["target_id"])
             relation["target_title"] = (target or {}).get("subject", "")
             relation["target_type"] = (target or {}).get("type", "")
         return {
@@ -307,9 +318,7 @@ class OrgOpsService:
             "relations": relations,
             "derived_tasks": [
                 self.public_task(task)
-                for task in rows(
-                    "SELECT * FROM org_tasks WHERE project_id=?", (unit["project_id"],)
-                )
+                for task in self._tasks([unit["project_id"]])
                 if memory_id in _decode_json(task.get("source_memory_ids_json"), [])
             ],
         }
@@ -349,7 +358,7 @@ class OrgOpsService:
                 for candidate_id in (record["from_memory_id"], record["to_memory_id"]):
                     if candidate_id in by_id:
                         continue
-                    candidate = self.memory.get(candidate_id)
+                    candidate = self._get_memory(candidate_id)
                     if candidate and candidate["project_id"] in space_ids:
                         by_id[candidate_id] = candidate
 
@@ -524,7 +533,7 @@ class OrgOpsService:
         }
 
     def get_owner(self, space_ids: list[str], object_id: str) -> dict:
-        task = row("SELECT * FROM org_tasks WHERE id=?", (object_id,))
+        task = self._get_task(object_id)
         if task:
             return {
                 "object_id": object_id,
@@ -532,7 +541,7 @@ class OrgOpsService:
                 "owner": task.get("owner", ""),
                 "evidence": _decode_json(task.get("source_memory_ids_json"), []),
             }
-        unit = self.memory.get(object_id)
+        unit = self._get_memory(object_id)
         if not unit:
             raise LookupError("No task or memory with that id")
         scope = unit.get("scope") or {}
@@ -597,7 +606,7 @@ class OrgOpsService:
         return {"count": len(tasks), "tasks": tasks[:limit]}
 
     def get_task_dependencies(self, task_id: str) -> dict:
-        task = row("SELECT * FROM org_tasks WHERE id=?", (task_id,))
+        task = self._get_task(task_id)
         if not task:
             raise LookupError("Task not found")
         graph = {item["id"]: item for item in self._tasks([task["project_id"]])}
@@ -1159,18 +1168,46 @@ class OrgOpsService:
         return f"Record {operation['type']} “{operation['title']}” in company memory"
 
     def list_plans(self, workspace_id: str, status: str = "") -> list[dict]:
-        if status:
-            records = rows(
-                "SELECT * FROM org_action_plans WHERE workspace_id=? AND status=? "
-                "ORDER BY created_at DESC LIMIT 50",
-                (workspace_id, status),
-            )
-        else:
-            records = rows(
-                "SELECT * FROM org_action_plans WHERE workspace_id=? "
-                "ORDER BY created_at DESC LIMIT 50",
-                (workspace_id,),
-            )
+        project_sql, project_params = self.scopes.ids_sql("p.project_id", self.visible_project_ids)
+        source_sql, source_params = self.scopes.project_sources_visibility_sql(
+            "p.project_id", self.allowed_team_ids
+        )
+        target = "COALESCE(NULLIF(json_extract(op.value,'$.space_id'),''),(SELECT project_id FROM org_tasks WHERE id=json_extract(op.value,'$.task_id')),p.project_id)"
+        target_sql, target_params = self.scopes.ids_sql(target, self.visible_project_ids)
+        target_sources, target_source_params = self.scopes.project_sources_visibility_sql(
+            target, self.allowed_team_ids
+        )
+        references, reference_params = self.scopes.memory_references_sql(
+            "json_extract(op.value,'$.source_memory_ids')",
+            self.allowed_team_ids,
+            self.visible_project_ids,
+        )
+        task_project, task_project_params = self.scopes.ids_sql(
+            "plan_task.project_id", self.visible_project_ids
+        )
+        task_memory, task_memory_params = self.scopes.memory_references_sql(
+            "plan_task.source_memory_ids_json", self.allowed_team_ids, self.visible_project_ids
+        )
+        records = rows(
+            f"SELECT p.* FROM org_action_plans p WHERE workspace_id=? AND (?='' OR status=?) "
+            f"AND (p.project_id='' OR {project_sql}) AND {source_sql} "
+            "AND NOT EXISTS (SELECT 1 FROM json_each(p.operations_json) op WHERE "
+            f"NOT {target_sql} OR NOT {target_sources} OR NOT {references} OR EXISTS "
+            "(SELECT 1 FROM org_tasks plan_task WHERE plan_task.id=json_extract(op.value,'$.task_id') "
+            f"AND (NOT {task_project} OR NOT {task_memory}))) ORDER BY p.created_at DESC LIMIT 50",
+            (
+                workspace_id,
+                status,
+                status,
+                *project_params,
+                *source_params,
+                *target_params,
+                *target_source_params,
+                *reference_params,
+                *task_project_params,
+                *task_memory_params,
+            ),
+        )
         return [self.public_plan(record) for record in records]
 
     def approve_plan(self, plan_id: str, workspace_id: str, approver: str) -> dict:
@@ -1279,17 +1316,40 @@ class OrgOpsService:
 
     # ------------------------------------------------------------- internals
 
+    def _get_memory(self, memory_id: str) -> dict | None:
+        predicate, params = self.scopes.memory_visibility_sql("m", self.allowed_team_ids)
+        project_sql, project_params = self.scopes.ids_sql("m.project_id", self.visible_project_ids)
+        item = row(
+            f"SELECT * FROM memory_units m WHERE id=? AND {predicate} AND {project_sql}",
+            (memory_id, *params, *project_params),
+        )
+        return decode(item) if item else None
+
+    def _task_visibility_sql(self) -> tuple[str, tuple]:
+        predicate, params = self.scopes.memory_references_sql(
+            "source_memory_ids_json", self.allowed_team_ids, self.visible_project_ids
+        )
+        project_sql, project_params = self.scopes.ids_sql("project_id", self.visible_project_ids)
+        return f"{predicate} AND {project_sql}", (*params, *project_params)
+
+    def _get_task(self, task_id: str) -> dict | None:
+        predicate, params = self._task_visibility_sql()
+        return row(f"SELECT * FROM org_tasks WHERE id=? AND {predicate}", (task_id, *params))
+
     def _units(self, space_id: str, kind: str = "") -> list[dict]:
-        return self.memory.list(space_id, latest=True, kind=kind, limit=2000)
+        return self.memory.list(
+            space_id, latest=True, kind=kind, limit=2000, allowed_team_ids=self.allowed_team_ids
+        )
 
     def _tasks(self, space_ids: Iterable[str]) -> list[dict]:
         ids = list(space_ids)
         if not ids:
             return []
         placeholders = ",".join("?" for _ in ids)
+        predicate, params = self._task_visibility_sql()
         return rows(
-            f"SELECT * FROM org_tasks WHERE project_id IN ({placeholders}) ORDER BY created_at",
-            tuple(ids),
+            f"SELECT * FROM org_tasks WHERE project_id IN ({placeholders}) AND {predicate} ORDER BY created_at",
+            (*ids, *params),
         )
 
     def _task_counts(self, space_ids: list[str]) -> dict[str, int]:
@@ -1304,10 +1364,11 @@ class OrgOpsService:
             return {}
         placeholders = ",".join("?" for _ in space_ids)
         counts: dict[str, dict[str, int]] = {}
+        predicate, params = self.scopes.memory_visibility_sql("memory_units", self.allowed_team_ids)
         for record in rows(
             f"SELECT project_id,type,COUNT(*) n FROM memory_units "
-            f"WHERE project_id IN ({placeholders}) AND is_latest=1 GROUP BY project_id,type",
-            tuple(space_ids),
+            f"WHERE project_id IN ({placeholders}) AND is_latest=1 AND {predicate} GROUP BY project_id,type",
+            (*space_ids, *params),
         ):
             bucket = counts.setdefault(record["project_id"], {"__total__": 0})
             bucket[record["type"]] = record["n"]

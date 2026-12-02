@@ -35,6 +35,7 @@ import re
 from typing import Any
 
 from app.core.database import connect, decode, new_id, rows, utcnow
+from app.governance.scopes import ScopeService
 
 TOKEN_RE = re.compile(r"[a-z0-9][a-z0-9_.-]{1,}")
 STOP_WORDS = frozenset(
@@ -232,7 +233,12 @@ def get(skill_id: str) -> dict[str, Any] | None:
 
 
 def list_skills(
-    workspace_id: str, project_id: str = "", status: str = "", limit: int = 100
+    workspace_id: str,
+    project_id: str = "",
+    status: str = "",
+    limit: int = 100,
+    *,
+    visible_project_ids: set[str] | None = None,
 ) -> list[dict[str, Any]]:
     where = "workspace_id=?"
     params: tuple[Any, ...] = (workspace_id,)
@@ -242,6 +248,9 @@ def list_skills(
     if status:
         where += " AND status=?"
         params += (status,)
+    predicate, scope_params = ScopeService().ids_sql("project_id", visible_project_ids)
+    where += f" AND {predicate}"
+    params += scope_params
     return [
         _shape(decode(item))
         for item in rows(

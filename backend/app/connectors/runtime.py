@@ -673,16 +673,27 @@ class ConnectorRuntime:
         )
 
     def get_tool_call(self, call_id: str, principal: dict[str, Any]) -> dict[str, Any]:
-        record = row("SELECT * FROM connector_tool_calls WHERE id=?", (call_id,))
-        if not record or record["workspace_id"] != principal["active_workspace_id"]:
+        predicate, params = self._tool_call_visibility(principal)
+        record = row(
+            f"SELECT * FROM connector_tool_calls WHERE id=? AND workspace_id=? AND {predicate}",
+            (call_id, principal["active_workspace_id"], *params),
+        )
+        if not record:
             raise ValueError("Connector tool call not found")
         return self._public_tool_call(record)
 
+    @staticmethod
+    def _tool_call_visibility(principal: dict[str, Any]) -> tuple[str, tuple]:
+        if principal.get("role") in {"owner", "admin"}:
+            return "1", ()
+        return "user_id=?", (principal["id"],)
+
     def list_tool_calls(self, principal: dict[str, Any], status: str = "") -> list[dict[str, Any]]:
+        predicate, params = self._tool_call_visibility(principal)
         records = rows(
-            """SELECT * FROM connector_tool_calls WHERE workspace_id=?
-            AND (?='' OR status=?) ORDER BY requested_at DESC""",
-            (principal["active_workspace_id"], status, status),
+            f"SELECT * FROM connector_tool_calls WHERE workspace_id=? "
+            f"AND (?='' OR status=?) AND {predicate} ORDER BY requested_at DESC",
+            (principal["active_workspace_id"], status, status, *params),
         )
         return [self._public_tool_call(item) for item in records]
 

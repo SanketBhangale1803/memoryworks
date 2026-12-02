@@ -27,6 +27,7 @@ from contextlib import nullcontext
 from typing import Any
 
 from app.core.database import connect, new_id, rows, utcnow
+from app.governance.scopes import ScopeService
 
 # Closed vocabulary: reward is derived from these, so they have to mean the same
 # thing in every row for the corpus to be trainable.
@@ -225,6 +226,14 @@ def record_outcome(
     outcome_id = new_id("out")
     now = utcnow()
     with connect() if _conn is None else nullcontext(_conn) as conn:
+        if (
+            action_event_id
+            and not conn.execute(
+                "SELECT id FROM action_events WHERE id=? AND context_event_id=? AND workspace_id=?",
+                (action_event_id, context_event_id, context["workspace_id"]),
+            ).fetchone()
+        ):
+            raise LookupError("Unknown action for this context event")
         conn.execute(
             "INSERT INTO outcome_events ("
             "id, context_event_id, action_event_id, workspace_id, project_id, outcome,"
@@ -327,7 +336,13 @@ def record_action_outcome(
         return action, observation
 
 
-def stats(workspace_id: str, project_id: str = "") -> dict[str, Any]:
+def stats(
+    workspace_id: str,
+    project_id: str = "",
+    *,
+    visible_project_ids: set[str] | None = None,
+    allowed_team_ids: list[str] | None = None,
+) -> dict[str, Any]:
     """Aggregate the loop's current state — including how much of it is still open.
 
     `closed_rate` is the number worth watching early on: a corpus is only as
@@ -338,6 +353,12 @@ def stats(workspace_id: str, project_id: str = "") -> dict[str, Any]:
     if project_id:
         where += " AND project_id=?"
         params += (project_id,)
+
+    scopes = ScopeService()
+    project_sql, project_params = scopes.ids_sql("project_id", visible_project_ids)
+    evidence_sql, evidence_params = scopes.context_visibility_sql(allowed_team_ids)
+    where += f" AND {project_sql} AND {evidence_sql}"
+    params += (*project_params, *evidence_params)
 
     contexts = rows(f"SELECT * FROM context_events WHERE {where}", params)
     if not contexts:
@@ -394,6 +415,8 @@ def export_training_records(
     project_id: str = "",
     labelled_only: bool = True,
     limit: int = 1000,
+    visible_project_ids: set[str] | None = None,
+    allowed_team_ids: list[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Emit the labelled corpus: one record per served context.
 
@@ -407,6 +430,12 @@ def export_training_records(
     if project_id:
         where += " AND project_id=?"
         params += (project_id,)
+
+    scopes = ScopeService()
+    project_sql, project_params = scopes.ids_sql("project_id", visible_project_ids)
+    evidence_sql, evidence_params = scopes.context_visibility_sql(allowed_team_ids)
+    where += f" AND {project_sql} AND {evidence_sql}"
+    params += (*project_params, *evidence_params)
 
     contexts = rows(
         f"SELECT * FROM context_events WHERE {where} ORDER BY created_at DESC, rowid DESC LIMIT ?",

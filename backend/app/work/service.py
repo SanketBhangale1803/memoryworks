@@ -6,6 +6,7 @@ from typing import Any
 
 from app.audit import AuditService
 from app.core.database import connect, decode, new_id, row, rows, utcnow
+from app.governance.scopes import ScopeService
 from app.memory.brain import CompanyBrainService
 from app.retrieval import RetrievalService
 
@@ -450,14 +451,34 @@ class MemoryWorkService:
         )
         return self.get(work_id) or {}
 
-    def list(self, project_id: str | None = None, limit: int = 100) -> list[dict[str, Any]]:
-        if project_id:
-            records = rows(
-                "SELECT * FROM memory_work WHERE project_id=? ORDER BY created_at DESC LIMIT ?",
-                (project_id, limit),
-            )
-        else:
-            records = rows("SELECT * FROM memory_work ORDER BY created_at DESC LIMIT ?", (limit,))
+    def list(
+        self,
+        project_id: str | None = None,
+        limit: int = 100,
+        *,
+        workspace_id: str | None = None,
+        visible_project_ids: set[str] | None = None,
+        allowed_team_ids: list[str] | None = None,
+    ) -> list[dict[str, Any]]:
+        scopes = ScopeService()
+        project_sql, project_params = scopes.ids_sql("w.project_id", visible_project_ids)
+        evidence_sql, evidence_params = scopes.work_visibility_sql(
+            allowed_team_ids, visible_project_ids
+        )
+        records = rows(
+            f"SELECT w.* FROM memory_work w WHERE (? IS NULL OR w.project_id=?) "
+            f"AND (? IS NULL OR w.workspace_id=?) AND {project_sql} AND {evidence_sql} "
+            "ORDER BY w.created_at DESC LIMIT ?",
+            (
+                project_id,
+                project_id,
+                workspace_id,
+                workspace_id,
+                *project_params,
+                *evidence_params,
+                limit,
+            ),
+        )
         return [self._hydrate(item, include_context=False) for item in records]
 
     def get(self, work_id: str) -> dict[str, Any] | None:

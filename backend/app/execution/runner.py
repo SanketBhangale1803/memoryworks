@@ -37,6 +37,7 @@ from typing import Any
 
 from app.core.config import settings
 from app.core.database import connect, decode, new_id, rows, utcnow
+from app.governance.scopes import ScopeService
 from app.outcomes import record_action, record_outcome
 from app.skills import distil, record_use
 
@@ -282,12 +283,21 @@ def _raw(run_id: str) -> dict[str, Any] | None:
     return decode(found[0]) if found else None
 
 
-def list_runs(workspace_id: str, project_id: str = "", limit: int = 50) -> list[dict[str, Any]]:
+def list_runs(
+    workspace_id: str,
+    project_id: str = "",
+    limit: int = 50,
+    *,
+    visible_project_ids: set[str] | None = None,
+) -> list[dict[str, Any]]:
     where = "workspace_id=?"
     params: tuple[Any, ...] = (workspace_id,)
     if project_id:
         where += " AND project_id=?"
         params += (project_id,)
+    predicate, scope_params = ScopeService().ids_sql("project_id", visible_project_ids)
+    where += f" AND {predicate}"
+    params += scope_params
     return [
         _shape(decode(item))
         for item in rows(
