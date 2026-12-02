@@ -1683,6 +1683,22 @@ def ingest_github(
     team_ids = _validate_team_scope(principal, request.team_ids)
     connector = GitHubConnector(ConnectorSecrets(principal["active_workspace_id"], principal["id"]))
     workspace_id = principal["active_workspace_id"]
+    if _import_needs_person(principal):
+        return _hold_import(
+            principal,
+            source="github",
+            source_ref=request.repo_url_or_path,
+            project_id=None,
+            team_ids=team_ids,
+            job_kind="github.ingest",
+            payload={
+                "user_id": principal["id"],
+                "workspace_id": workspace_id,
+                "request": request.model_dump(),
+                "team_ids": team_ids,
+            },
+            preview=f"GitHub repository {request.repo_url_or_path}",
+        )
     if request.background:
         running = row(
             """
@@ -1813,6 +1829,23 @@ def ingest_upload(
 ):
     principal = _authorize_project(request.project_id, authorization, write=True)
     team_ids = _validate_team_scope(principal, request.team_ids)
+    if _import_needs_person(principal):
+        return _hold_import(
+            principal,
+            source="upload",
+            source_ref=request.title,
+            project_id=request.project_id,
+            team_ids=team_ids,
+            job_kind="source.ingest",
+            payload={
+                "source": "upload",
+                "request": request.model_dump(),
+                "workspace_id": principal["active_workspace_id"],
+                "user_id": principal["id"],
+                "team_ids": team_ids,
+            },
+            preview=f"{request.title}\n\n{request.content}",
+        )
     job_id = _create_job("upload", request.title, project_id=request.project_id, team_ids=team_ids)
     if request.background:
         background_jobs.enqueue(
@@ -1894,6 +1927,30 @@ async def ingest_file(
         principal, [item for item in team_ids.replace(",", " ").split() if item]
     )
     source_type = "document" if source_type == "doc" else source_type
+    if _import_needs_person(principal):
+        held = {
+            "project_id": project_id,
+            "source_type": source_type,
+            "title": document.title or filename,
+            "text": document.text,
+            "metadata": {**document.metadata, "path": filename},
+        }
+        return _hold_import(
+            principal,
+            source="document",
+            source_ref=filename,
+            project_id=project_id,
+            team_ids=scoped_team_ids,
+            job_kind="source.ingest",
+            payload={
+                "source": "document",
+                "request": held,
+                "workspace_id": principal["active_workspace_id"],
+                "user_id": principal["id"],
+                "team_ids": scoped_team_ids,
+            },
+            preview=f"{held['title']}\n\n{document.text}",
+        )
     result = ingestion.ingest_item(
         project_id,
         source_type,
@@ -1924,7 +1981,30 @@ def ingest_website(request: WebIngestRequest, authorization: str | None = Header
     """
     principal = _authorize_project(request.project_id, authorization, write=True)
     team_ids = _validate_team_scope(principal, request.team_ids)
+    if _import_needs_person(principal):
+        return _hold_import(
+            principal,
+            source="website",
+            source_ref=request.url,
+            project_id=request.project_id,
+            team_ids=team_ids,
+            job_kind="source.ingest",
+            payload={
+                "source": "website",
+                "request": request.model_dump(),
+                "workspace_id": principal["active_workspace_id"],
+                "user_id": principal["id"],
+                "team_ids": team_ids,
+            },
+            preview=f"Web page {request.url}",
+        )
     job_id = _create_job("website", request.url, project_id=request.project_id, team_ids=team_ids)
+    return _ingest_website_source(request, principal, team_ids, job_id)
+
+
+def _ingest_website_source(
+    request: WebIngestRequest, principal: dict, team_ids: list[str], job_id: str
+) -> dict:
     try:
         document, fetch_metadata = fetch_web_document(request.url)
         result = ingestion.ingest_item(
@@ -1966,6 +2046,23 @@ def ingest_slack(
 ):
     principal = _authorize_project(request.project_id, authorization, write=True)
     team_ids = _validate_team_scope(principal, request.team_ids)
+    if _import_needs_person(principal):
+        return _hold_import(
+            principal,
+            source="slack",
+            source_ref=request.channel_id,
+            project_id=request.project_id,
+            team_ids=team_ids,
+            job_kind="source.ingest",
+            payload={
+                "source": "slack",
+                "request": request.model_dump(),
+                "workspace_id": principal["active_workspace_id"],
+                "user_id": principal["id"],
+                "team_ids": team_ids,
+            },
+            preview=f"Slack channel {request.channel_id} (up to {request.limit} messages)",
+        )
     job_id = _create_job(
         "slack", request.channel_id, project_id=request.project_id, team_ids=team_ids
     )
@@ -2222,6 +2319,164 @@ def ingest_job(job_id: str, authorization: str | None = Header(default=None)):
     ):
         raise HTTPException(404, "Ingestion job not found")
     return decode(item)
+
+
+# ---- imports that wait for a person
+#
+# Company memory is what briefings repeat to every other agent, so content an
+# agent (MCP OAuth) or automation (workspace API key) brings in is held until
+# an owner or admin approves it. Otherwise an agent misled by injected content
+# could plant "memory" that briefings then hand to other agents as fact.
+
+IMPORT_APPROVAL_MESSAGE = (
+    "Held for approval: a workspace owner or admin must approve this import in "
+    "MemoryWorks before it becomes company memory. Poll the job for its status."
+)
+
+
+def _import_needs_person(principal: dict) -> bool:
+    return principal.get("auth_type") in {"api_key", "mcp_oauth"}
+
+
+def _hold_import(
+    principal: dict,
+    *,
+    source: str,
+    source_ref: str,
+    project_id: str | None,
+    team_ids: list[str],
+    job_kind: str,
+    payload: dict[str, Any],
+    preview: str = "",
+) -> dict:
+    workspace_id = principal["active_workspace_id"]
+    job_id = _create_job(
+        source,
+        source_ref,
+        project_id=project_id,
+        workspace_id=workspace_id,
+        team_ids=team_ids,
+        status="pending_approval",
+    )
+    with connect() as conn:
+        conn.execute(
+            """INSERT INTO import_approvals
+            (job_id,workspace_id,project_id,source,source_ref,job_kind,payload_json,preview,
+             requested_by,requester_name,auth_type,status,created_at)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,'pending',?)""",
+            (
+                job_id,
+                workspace_id,
+                project_id,
+                source,
+                source_ref,
+                job_kind,
+                json.dumps({**payload, "job_id": job_id}),
+                preview[:2000],
+                principal["id"],
+                principal.get("display_name") or principal.get("email") or "",
+                principal.get("auth_type", ""),
+                utcnow(),
+            ),
+        )
+    audit.record(
+        "ingestion.approval_requested",
+        f"{source} import is waiting for approval",
+        project_id,
+        payload={"job_id": job_id, "source_ref": source_ref, "requested_by": principal["id"]},
+    )
+    return {"job_id": job_id, "status": "pending_approval", "message": IMPORT_APPROVAL_MESSAGE}
+
+
+def _public_import_approval(record: dict) -> dict:
+    return {
+        key: record[key]
+        for key in (
+            "job_id",
+            "project_id",
+            "source",
+            "source_ref",
+            "preview",
+            "requested_by",
+            "requester_name",
+            "auth_type",
+            "status",
+            "created_at",
+            "resolved_by",
+            "resolved_at",
+        )
+    }
+
+
+@router.get("/ingest/approvals")
+def list_import_approvals(
+    status: str = "pending", authorization: str | None = Header(default=None)
+):
+    """Imports waiting for (or resolved by) a person. Admins see the workspace's."""
+    principal = _authorize_workspace(authorization)
+    records = rows(
+        """SELECT * FROM import_approvals WHERE workspace_id=? AND (?='' OR status=?)
+        ORDER BY created_at DESC LIMIT 200""",
+        (principal["active_workspace_id"], status, status),
+    )
+    admin_view = principal["role"] in {"owner", "admin"} and principal["auth_type"] == "session"
+    visible = _visible_project_ids(principal)
+    return [
+        _public_import_approval(record)
+        for record in records
+        if (admin_view or record["requested_by"] == principal["id"])
+        and (not record["project_id"] or visible is None or record["project_id"] in visible)
+    ]
+
+
+@router.post("/ingest/approvals/{job_id}/resolve")
+def resolve_import_approval(
+    job_id: str,
+    request: MemoryProposalResolutionRequest,
+    background_tasks: BackgroundTasks,
+    authorization: str | None = Header(default=None),
+):
+    """A person approves (the import runs) or rejects (nothing is imported)."""
+    principal = _authorize_workspace(authorization, admin=True)
+    record = row("SELECT * FROM import_approvals WHERE job_id=?", (job_id,))
+    if not record or record["workspace_id"] != principal["active_workspace_id"]:
+        raise HTTPException(404, "Import approval not found")
+    if record["project_id"]:
+        _authorize_project_for_principal(principal, record["project_id"], write=True)
+    decision = "approved" if request.approved else "rejected"
+    now = utcnow()
+    with connect() as conn:
+        claimed = conn.execute(
+            """UPDATE import_approvals SET status=?,resolved_by=?,resolved_at=?
+            WHERE job_id=? AND status='pending'""",
+            (decision, principal["id"], now, job_id),
+        ).rowcount
+        if not claimed:
+            raise HTTPException(409, "Import approval is already resolved")
+        conn.execute(
+            "UPDATE ingestion_jobs SET status=?,progress=?,updated_at=? WHERE id=?",
+            (
+                "running" if request.approved else "rejected",
+                5 if request.approved else 100,
+                now,
+                job_id,
+            ),
+        )
+    audit.record(
+        f"ingestion.approval_{decision}",
+        f"{record['source']} import {decision}",
+        record["project_id"],
+        payload={"job_id": job_id, "resolved_by": principal["id"]},
+    )
+    if request.approved:
+        background_jobs.enqueue(
+            record["job_kind"],
+            json.loads(record["payload_json"]),
+            background_tasks=background_tasks,
+        )
+    return _public_import_approval(
+        {**record, "status": decision, "resolved_by": principal["id"], "resolved_at": now}
+    )
 
 
 @router.post("/ask")
@@ -4929,6 +5184,7 @@ def _create_job(
     project_id: str | None = None,
     workspace_id: str | None = None,
     team_ids: list[str] | None = None,
+    status: str = "running",
 ) -> str:
     job_id = new_id("job")
     now = utcnow()
@@ -4938,7 +5194,7 @@ def _create_job(
             INSERT INTO ingestion_jobs
             (id, project_id, workspace_id, source, source_ref, status, progress,
              warnings_json, created_at, updated_at, team_ids_json)
-            VALUES (?,?,?,?,?,'running',5,'[]',?,?,?)
+            VALUES (?,?,?,?,?,?,?,'[]',?,?,?)
             """,
             (
                 job_id,
@@ -4946,6 +5202,8 @@ def _create_job(
                 workspace_id,
                 source,
                 source_ref,
+                status,
+                5 if status == "running" else 0,
                 now,
                 now,
                 json.dumps(team_ids) if team_ids is not None else None,
@@ -5047,6 +5305,8 @@ def _source_ingest_job(payload: dict[str, Any]) -> None:
     functions = {
         "upload": (UploadRequest, _ingest_upload_source),
         "slack": (SlackIngestRequest, _ingest_slack_source),
+        "website": (WebIngestRequest, _ingest_website_source),
+        "document": (dict, _ingest_held_document),
     }
     model, ingest_source = functions[payload["source"]]
     ingest_source(
@@ -5055,6 +5315,24 @@ def _source_ingest_job(payload: dict[str, Any]) -> None:
         list(payload["team_ids"]),
         payload["job_id"],
     )
+
+
+def _ingest_held_document(request: dict, principal: dict, team_ids: list[str], job_id: str) -> dict:
+    """Ingest a file's extracted text that waited for approval."""
+    try:
+        result = ingestion.ingest_item(
+            request["project_id"],
+            request["source_type"],
+            request["title"],
+            request["text"],
+            metadata={**request["metadata"], "team_ids": team_ids, "actor": principal["id"]},
+        )
+        payload = {"project_id": request["project_id"], **result, "status": "success"}
+        _finish_job(job_id, "succeeded", payload)
+        return {"job_id": job_id, **payload}
+    except Exception as exc:
+        _fail_job(job_id, exc)
+        raise
 
 
 @background_jobs.handler("github.ingest")

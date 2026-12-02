@@ -138,10 +138,21 @@ def test_github_http_rejects_server_paths_before_enqueue(graph, monkeypatch, tmp
     assert rows("SELECT * FROM background_jobs") == []
 
 
+def _approve(client, job_id, session):
+    # Agent imports wait for a person (audit #8); the owner approves here.
+    response = client.post(
+        f"/api/ingest/approvals/{job_id}/resolve",
+        json={"approved": True},
+        headers={"Authorization": f"Bearer {session}"},
+    )
+    assert response.status_code == 200, response.text
+
+
 def test_github_slug_is_converted_to_a_remote_url_before_enqueue(graph, monkeypatch):
-    workspace, user_id, _, _ = _setup(graph)
+    workspace, user_id, _, session = _setup(graph)
     monkeypatch.setattr(settings, "background_work_enabled", False)
-    response = _client().post(
+    client = _client()
+    response = client.post(
         "/api/ingest/github",
         json={
             "repo_url_or_path": "acme/new",
@@ -151,6 +162,9 @@ def test_github_slug_is_converted_to_a_remote_url_before_enqueue(graph, monkeypa
         headers=_oauth(workspace, user_id, ["read", "write"]),
     )
     assert response.status_code == 200
+    assert response.json()["status"] == "pending_approval"
+    assert rows("SELECT * FROM background_jobs") == []
+    _approve(client, response.json()["job_id"], session)
     jobs = rows("SELECT * FROM background_jobs")
     assert len(jobs) == 1
     assert (
@@ -298,7 +312,7 @@ def test_remote_repository_never_uses_a_mounted_local_directory(graph, monkeypat
 def test_background_imports_keep_validated_scope_and_record_the_result(graph, monkeypatch, kind):
     from app import jobs
 
-    workspace, user_id, project, _ = _setup(graph)
+    workspace, user_id, project, session = _setup(graph)
     monkeypatch.setattr(settings, "background_work_enabled", False)
     team = ScopeService().create_team(workspace, "API team")["id"]
     body = {"project_id": project, "background": True, "team_ids": [team]}
@@ -329,7 +343,9 @@ def test_background_imports_keep_validated_scope_and_record_the_result(graph, mo
     client = _client()
     response = client.post(f"/api/ingest/{kind}", json=body, headers=headers)
     assert response.status_code == 200
-    assert response.json()["status"] == "running"
+    assert response.json()["status"] == "pending_approval"
+    assert rows("SELECT * FROM background_jobs") == []
+    _approve(client, response.json()["job_id"], session)
     assert seen == []
     queued = rows("SELECT * FROM background_jobs")
     assert len(queued) == 1

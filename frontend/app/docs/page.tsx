@@ -52,9 +52,9 @@ const hostedTools = [
   ["orgmemory_request_connector_action", "write", "Request an external write; always waits for human approval."],
   ["orgmemory_list_connector_action_requests", "read", "Those requests and their status."],
   ["orgmemory_get_ingestion_job", "read", "Status and results of a queued import."],
-  ["orgmemory_ingest_github_repo", "write", "Queue a GitHub repository import; return its job ID."],
-  ["orgmemory_ingest_slack_channel", "write", "Queue a Slack channel import; return its job ID."],
-  ["orgmemory_upload_source", "write", "Queue pasted source ingestion; return its job ID."],
+  ["orgmemory_ingest_github_repo", "write", "Ask to import a GitHub repository; waits for a person's approval."],
+  ["orgmemory_ingest_slack_channel", "write", "Ask to import a Slack channel; waits for a person's approval."],
+  ["orgmemory_upload_source", "write", "Ask to add pasted text to memory; waits for a person's approval."],
   ["orgmemory_compile_skill", "write", "Compile current scoped memory into a versioned skill."],
   ["orgmemory_create_work", "write", "Create a source-backed work package."],
   ["orgmemory_complete_work_step", "write", "Report output for a work step; never approve a step."],
@@ -188,7 +188,7 @@ const coreApiRows = [
   ["GET", "/api/auth/me", "The signed-in principal and workspaces."],
   ["GET", "/api/projects", "List projects visible to the caller."],
   ["POST", "/api/projects", "Create a project memory boundary."],
-  ["POST", "/api/ingest/upload", "Add a document or source payload."],
+  ["POST", "/api/ingest/upload", "Add a document or source payload (held for approval from agents and API keys)."],
   ["POST", "/api/ask", "Compile evidence and answer a question."],
   ["GET", "/api/models", "List GLM, GPT, Claude, Gemini, Grok, and Kimi readiness."],
   ["GET", "/api/keys", "List workspace API keys."],
@@ -341,8 +341,10 @@ export default function DocsPage() {
             </div>
             <p>
               Tokens carry <code>read</code> and, if you approve it, <code>write</code>. Write access allows source imports, skill compilation, work creation and completion,
-              outcome reporting, and connector action requests. Imports return a job ID; poll
-              <code>/api/ingest/jobs/{"{job_id}"}</code> for results. GitHub imports accept repository
+              outcome reporting, and connector action requests. Imports wait for a workspace owner or
+              admin to approve them on the Approvals page before they become company memory; they
+              return a job ID with status <code>pending_approval</code>, and
+              <code>/api/ingest/jobs/{"{job_id}"}</code> follows them to the result. GitHub imports accept repository
               URLs or owner/repo slugs, never server paths. External connector writes and work
               approvals still require a person in the web app.
             </p>

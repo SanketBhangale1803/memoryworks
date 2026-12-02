@@ -1775,6 +1775,7 @@ input:focus, textarea:focus, select:focus { border-color: var(--accent); box-sha
 .ap-row-body { display:flex; flex-direction:column; gap:4px; min-width:0; }
 .ap-row-body strong { color:var(--ink); font-size:13.5px; font-weight:620; }
 .ap-row-body p { margin:0; color:var(--ink-soft); font-size:12.5px; line-height:1.6; overflow-wrap:anywhere; }
+.ap-row-body p.ap-preview { white-space:pre-wrap; max-height:9.6em; overflow:hidden; }
 .ap-row-body em { color:var(--maroon); font-style:normal; font-weight:600; }
 .ap-row-body code { align-self:flex-start; max-width:100%; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .ap-row-actions { display:flex; flex-wrap:wrap; gap:8px; }

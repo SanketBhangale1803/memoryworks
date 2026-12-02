@@ -65,6 +65,7 @@ HUMAN_DECISION_PATH = re.compile(
     r"|work/[^/]+/steps/[^/]+/resolve"
     r"|org/plans/[^/]+/(?:approve|reject)"
     r"|memory/proposals/[^/]+/resolve"
+    r"|ingest/approvals/[^/]+/resolve"
     r"|memories/[^/]+/(?:approve|reject)"
     r"|repository-refresh-requests/[^/]+/resolve"
     r"|actions/(?:approve|deny)"

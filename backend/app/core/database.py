@@ -259,6 +259,18 @@ CREATE TABLE IF NOT EXISTS mcp_refresh_tokens (
 CREATE TABLE IF NOT EXISTS mcp_revoked_grants (
   grant_id TEXT PRIMARY KEY, revoked_at TEXT NOT NULL
 );
+-- Imports requested by agents or API keys wait here for a person. The payload
+-- is the background job that runs, unchanged, once an owner or admin approves.
+CREATE TABLE IF NOT EXISTS import_approvals (
+  job_id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL, project_id TEXT,
+  source TEXT NOT NULL, source_ref TEXT NOT NULL, job_kind TEXT NOT NULL,
+  payload_json TEXT NOT NULL, preview TEXT NOT NULL DEFAULT '',
+  requested_by TEXT NOT NULL, requester_name TEXT NOT NULL DEFAULT '',
+  auth_type TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending',
+  created_at TEXT NOT NULL, resolved_by TEXT, resolved_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_import_approvals_pending
+  ON import_approvals(workspace_id, status, created_at);
 CREATE TABLE IF NOT EXISTS ingestion_jobs (
   id TEXT PRIMARY KEY, project_id TEXT, workspace_id TEXT, source TEXT NOT NULL,
   source_ref TEXT NOT NULL, status TEXT NOT NULL, progress INTEGER NOT NULL DEFAULT 0,

@@ -31,6 +31,7 @@ DECISION_PATHS = [
     "/api/org/plans/plan_x/approve",
     "/api/org/plans/plan_x/reject",
     "/api/memory/proposals/prop_x/resolve",
+    "/api/ingest/approvals/job_x/resolve",
     "/api/memories/mem_x/approve",
     "/api/memories/mem_x/reject",
     "/api/repository-refresh-requests/req_x/resolve",

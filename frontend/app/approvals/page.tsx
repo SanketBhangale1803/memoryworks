@@ -28,6 +28,27 @@ type ConnectorToolCall = {
   arguments?: { declared_keys?: string[] };
 };
 
+/* Content an agent or API key wants to import. It becomes company memory only
+   after an owner or admin approves; the preview is what would be imported. */
+type ImportApproval = {
+  job_id: string;
+  source: string;
+  source_ref: string;
+  preview: string;
+  requester_name: string;
+  auth_type: string;
+  status: string;
+  created_at: string;
+};
+
+const IMPORT_SOURCES: Record<string, string> = {
+  upload: "Pasted text",
+  document: "File",
+  website: "Web page",
+  slack: "Slack channel",
+  github: "GitHub repository",
+};
+
 const REFRESH_STATES: Record<string, { label: string; tone: "info" | "success" | "danger" | "warning" }> = {
   queued: { label: "queued", tone: "info" },
   running: { label: "refreshing", tone: "info" },
@@ -43,6 +64,7 @@ export default function Approvals() {
   const [proposals, setProposals] = useState<MemoryWorksProposal[]>([]);
   const [plans, setPlans] = useState<OrgPlan[]>([]);
   const [connectorCalls, setConnectorCalls] = useState<ConnectorToolCall[]>([]);
+  const [imports, setImports] = useState<ImportApproval[]>([]);
   const [loaded, setLoaded] = useState(false);
   const [busyId, setBusyId] = useState("");
   const [note, setNote] = useState("");
@@ -62,6 +84,7 @@ export default function Approvals() {
       track(api<MemoryWorksProposal[]>("/api/memory/proposals"), setProposals),
       track(orgApi.plans("pending_approval").then((result) => result.plans || []), setPlans),
       track(api<ConnectorToolCall[]>("/api/connector-tool-calls"), setConnectorCalls),
+      track(api<ImportApproval[]>("/api/ingest/approvals"), setImports),
     ])
       .then(() => {
         const expired = failures.find(isUnauthorized);
@@ -98,7 +121,8 @@ export default function Approvals() {
     waitingProposals.length +
     plans.length +
     requests.filter((item) => item.status === "pending_approval").length +
-    waitingCalls.length;
+    waitingCalls.length +
+    imports.length;
 
   async function decide(id: string, work: () => Promise<string>) {
     setBusyId(id);
@@ -150,6 +174,17 @@ export default function Approvals() {
         body: JSON.stringify({ approved }),
       });
       return approved ? `Approved — the ${call.provider} call ${result.status}.` : "Declined.";
+    });
+
+  const resolveImport = (item: ImportApproval, approved: boolean) =>
+    decide(item.job_id, async () => {
+      await api(`/api/ingest/approvals/${encodeURIComponent(item.job_id)}/resolve`, {
+        method: "POST",
+        body: JSON.stringify({ approved }),
+      });
+      return approved
+        ? `Importing “${item.source_ref}”. It becomes company memory when the import finishes.`
+        : `Declined “${item.source_ref}”. Nothing was imported.`;
     });
 
   const actions = (id: string, onApprove: () => void, onDecline: () => void, approveLabel = "Approve") =>
@@ -209,6 +244,32 @@ export default function Approvals() {
                 </div>
               </div>
               {actions(proposal.id, () => void resolveProposal(proposal, true), () => void resolveProposal(proposal, false))}
+            </article>
+          ))}
+        </section>
+      )}
+
+      {imports.length > 0 && (
+        <section className="ap-card">
+          <div className="ap-card-head">
+            <h2>Imports from agents</h2>
+            <span className="subtle">Content an agent or API key wants to add to company memory</span>
+          </div>
+          {imports.map((item) => (
+            <article className="ap-row" key={item.job_id}>
+              <div className="ap-row-main">
+                <div className="ap-row-body">
+                  <strong>
+                    {IMPORT_SOURCES[item.source] || item.source} · {item.source_ref}
+                  </strong>
+                  {item.preview && <p className="ap-preview">{item.preview.slice(0, 600)}</p>}
+                  <small className="subtle">
+                    Requested by {item.requester_name || (item.auth_type === "api_key" ? "an API key" : "an agent")} ·{" "}
+                    {formatDate(item.created_at)}
+                  </small>
+                </div>
+              </div>
+              {actions(item.job_id, () => void resolveImport(item, true), () => void resolveImport(item, false), "Approve & import")}
             </article>
           ))}
         </section>

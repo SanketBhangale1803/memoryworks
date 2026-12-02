@@ -40,14 +40,16 @@ Then run `/mcp` in Claude Code and choose **Authenticate**; a browser window ope
 | `orgmemory_request_connector_action` | `write` | Ask to write to a connected tool; always waits for approval |
 | `orgmemory_list_connector_action_requests` | `read` | Those requests and their status |
 | `orgmemory_get_ingestion_job` | `read` | Status and results of a queued import |
-| `orgmemory_ingest_github_repo` | `write` | Queue a GitHub repository import; return its job ID |
-| `orgmemory_ingest_slack_channel` | `write` | Queue a Slack channel import; return its job ID |
-| `orgmemory_upload_source` | `write` | Queue pasted source ingestion; return its job ID |
+| `orgmemory_ingest_github_repo` | `write` | Ask to import a GitHub repository; waits for a person's approval |
+| `orgmemory_ingest_slack_channel` | `write` | Ask to import a Slack channel; waits for a person's approval |
+| `orgmemory_upload_source` | `write` | Ask to add pasted text to memory; waits for a person's approval |
 | `orgmemory_compile_skill` | `write` | Compile current scoped memory into a versioned skill |
 | `orgmemory_create_work` | `write` | Create a source-backed work package |
 | `orgmemory_complete_work_step` | `write` | Report output for a work step; never approve a step |
 
 A connector that was authorized with `read` only must be reconnected to get `write`.
+
+Imports from agents (MCP OAuth) and workspace API keys never become company memory on their own: they return `status: pending_approval` and wait on the **Approvals** page until a workspace owner or admin approves or declines them. Only then does the import run; poll the job to follow it.
 
 ## Run
 
@@ -100,9 +102,9 @@ Hosted and self-hosted servers register the same catalog (the scopes are in
 | `orgmemory_request_connector_action` | Ask to write to a connected tool — always waits for approval |
 | `orgmemory_list_connector_action_requests` | See those requests and their status |
 | `orgmemory_get_ingestion_job` | Status and results of an import queued by an ingest or upload tool |
-| `orgmemory_ingest_github_repo` | Queue a GitHub repository import; return its job ID |
-| `orgmemory_ingest_slack_channel` | Queue a Slack channel import; return its job ID |
-| `orgmemory_upload_source` | Queue pasted source ingestion; return its job ID |
+| `orgmemory_ingest_github_repo` | Ask to import a GitHub repository; waits for a person's approval |
+| `orgmemory_ingest_slack_channel` | Ask to import a Slack channel; waits for a person's approval |
+| `orgmemory_upload_source` | Ask to add pasted text to memory; waits for a person's approval |
 | `orgmemory_compile_skill` | Compile current scoped memory into a versioned skill |
 | `orgmemory_create_work` | Create a source-backed work package |
 | `orgmemory_complete_work_step` | Report output for a work step; never approve a step |

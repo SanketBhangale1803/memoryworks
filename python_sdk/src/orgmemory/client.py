@@ -145,6 +145,12 @@ class MemoryWorks:
         artifact_type: str = "",
         artifact_name: str = "",
     ) -> dict[str, Any]:
+        """Add content to company memory.
+
+        With a workspace API key the import waits for a person: the result has
+        ``status: "pending_approval"`` and a ``job_id`` until a workspace owner
+        or admin approves it in MemoryWorks.
+        """
         return self._request(
             "POST",
             "/api/ingest/upload",
@@ -369,6 +375,12 @@ class AsyncMemoryWorks:
         artifact_type: str = "",
         artifact_name: str = "",
     ) -> dict[str, Any]:
+        """Add content to company memory.
+
+        With a workspace API key the import waits for a person: the result has
+        ``status: "pending_approval"`` and a ``job_id`` until a workspace owner
+        or admin approves it in MemoryWorks.
+        """
         return await self._request(
             "POST",
             "/api/ingest/upload",

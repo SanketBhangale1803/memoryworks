@@ -113,6 +113,7 @@ SNAPSHOT_TABLES = (
     "connector_sync_jobs",
     "repository_refresh_requests",
     "memory_proposals",
+    "import_approvals",
     "org_tasks",
     "org_watches",
     "org_watch_findings",
@@ -294,6 +295,21 @@ def _tenant(label: str, graph) -> dict:
             status="succeeded",
             result_json=json.dumps({"project_id": pid, "content": secret}),
         )
+    # A held agent import on the main job: its preview is the workspace's secret.
+    _insert(
+        "import_approvals",
+        job_id=result["job_id"],
+        workspace_id=ws,
+        project_id=project,
+        source="upload",
+        source_ref=secret,
+        job_kind="source.ingest",
+        payload_json=json.dumps({"source": "upload", "request": {}, "job_id": result["job_id"]}),
+        preview=secret,
+        requested_by=uid,
+        auth_type="mcp_oauth",
+        status="pending",
+    )
     result["runbook_id"] = _insert(
         "runbooks",
         id=new_id("rb"),
@@ -982,9 +998,9 @@ def test_route_authz_matrix(audit_state, route, case):
 
 
 def test_inventory_includes_every_scoped_route():
-    assert len(ROUTES) == 197
+    assert len(ROUTES) == 199
     assert {module: sum(r.endpoint.__module__ == module for r in ROUTES) for module in MODULES} == {
-        "app.api.routes": 157,
+        "app.api.routes": 159,
         "app.api.org_routes": 32,
         "app.auth.mcp_oauth": 8,
     }

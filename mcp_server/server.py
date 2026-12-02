@@ -200,10 +200,11 @@ def _github_repository_url(value: str) -> str:
 
 @mcp.tool(annotations=APPEND_ONLY, meta={"orgmemory/toolKind": "write"})
 def orgmemory_ingest_github_repo(repo_url_or_path: str, project_name: str) -> dict:
-    """Queue a GitHub repository import; return its ingestion job ID.
+    """Ask to import a GitHub repository; a person approves it before it runs.
 
     Accepts a GitHub repository URL or owner/repo slug, never a server path.
-    Poll orgmemory_get_ingestion_job(job_id) for completion.
+    Returns a job ID with status pending_approval; poll
+    orgmemory_get_ingestion_job(job_id) for approval and completion.
     """
     repository = _github_repository_url(repo_url_or_path)
     return call(
@@ -220,7 +221,10 @@ def orgmemory_ingest_github_repo(repo_url_or_path: str, project_name: str) -> di
 
 @mcp.tool(annotations=APPEND_ONLY, meta={"orgmemory/toolKind": "write"})
 def orgmemory_ingest_slack_channel(project_id: str, channel_id: str, limit: int = 200) -> dict:
-    """Queue a Slack channel import; poll orgmemory_get_ingestion_job with its job ID."""
+    """Ask to import a Slack channel; a person approves it before it runs.
+
+    Returns a job ID with status pending_approval; poll orgmemory_get_ingestion_job.
+    """
     return call(
         "POST",
         "/api/ingest/slack",
@@ -236,7 +240,10 @@ def orgmemory_ingest_slack_channel(project_id: str, channel_id: str, limit: int 
 
 @mcp.tool(annotations=APPEND_ONLY, meta={"orgmemory/toolKind": "write"})
 def orgmemory_upload_source(project_id: str, source_type: str, title: str, content: str) -> dict:
-    """Queue pasted source ingestion; poll orgmemory_get_ingestion_job with its job ID."""
+    """Ask to add pasted text to memory; a person approves it before it is saved.
+
+    Returns a job ID with status pending_approval; poll orgmemory_get_ingestion_job.
+    """
     return call(
         "POST",
         "/api/ingest/upload",

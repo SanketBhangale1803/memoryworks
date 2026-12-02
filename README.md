@@ -596,7 +596,7 @@ npm --prefix frontend test
 
 | Suite | Result |
 |---|---|
-| Backend (`pytest backend`) | 2,883 passed, 1 skipped (784 behaviour tests + 2,099 authorization-matrix cases; 1 deliberate live-LLM contract test skipped) |
+| Backend (`pytest backend`) | 2,918 passed, 1 skipped (behaviour tests plus the authorization matrix; 1 deliberate live-LLM contract test skipped) |
 | Frontend (`node:test`) | 43 passed |
 | Python SDK | 38 passed |
 | MCP server (`pytest mcp_server/tests`) | 55 passed |

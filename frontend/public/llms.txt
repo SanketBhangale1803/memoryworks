@@ -27,12 +27,13 @@ Every company answer carries its evidence or abstains. Source imports, skill com
   - `orgmemory_request_connector_action` (write): Request an external write; always waits for human approval.
   - `orgmemory_list_connector_action_requests` (read): Those requests and their status.
   - `orgmemory_get_ingestion_job` (read): Status and results of a queued import.
-  - `orgmemory_ingest_github_repo` (write): Queue a GitHub repository import; return its job ID.
-  - `orgmemory_ingest_slack_channel` (write): Queue a Slack channel import; return its job ID.
-  - `orgmemory_upload_source` (write): Queue pasted source ingestion; return its job ID.
+  - `orgmemory_ingest_github_repo` (write): Ask to import a GitHub repository; waits for a person's approval.
+  - `orgmemory_ingest_slack_channel` (write): Ask to import a Slack channel; waits for a person's approval.
+  - `orgmemory_upload_source` (write): Ask to add pasted text to memory; waits for a person's approval.
   - `orgmemory_compile_skill` (write): Compile current scoped memory into a versioned skill.
   - `orgmemory_create_work` (write): Create a source-backed work package.
   - `orgmemory_complete_work_step` (write): Report output for a work step; never approve a step.
+- Imports from agents and API keys wait for a person: they return `status: pending_approval` until a workspace owner or admin approves them in MemoryWorks.
 - Imports return a `job_id`; poll `orgmemory_get_ingestion_job` (or `GET /api/ingest/jobs/{job_id}`) for status and results with the same workspace credentials.
 - GitHub imports accept a GitHub repository URL or `owner/repo` slug, never a server path.
 - Work completion cannot approve a step. Request external writes through `orgmemory_request_connector_action` for human approval.
