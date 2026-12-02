@@ -13,13 +13,14 @@ from typing import Any
 import pytest
 
 from app.graph.arcadedb_store import ArcadeDBGraphStore
-from app.graph.migrations import schema_commands
-from app.graph.schema import EDGE_TYPES
+from app.graph.migrations import VERTEX_TYPES, schema_commands
+from app.graph.schema import EDGE_TYPES, PROJECT_SCOPED_VERTEX_TYPES
 
 
 class FakeClient:
     def __init__(self, query_results: dict[str, list[dict[str, Any]]] | None = None) -> None:
         self.commands: list[tuple[str, dict[str, Any], str]] = []
+        self.queries: list[tuple[str, dict[str, Any], str]] = []
         self.query_results = query_results or {}
 
     def command(self, command: str, params: dict[str, Any] | None = None, language: str = "sql"):
@@ -27,6 +28,7 @@ class FakeClient:
         return []
 
     def query(self, command: str, params: dict[str, Any] | None = None, language: str = "sql"):
+        self.queries.append((command, dict(params or {}), language))
         for marker, result in self.query_results.items():
             if marker in command:
                 return result
@@ -120,5 +122,78 @@ def test_every_edge_type_gets_an_edge_key_index():
     commands = schema_commands()
     for edge_type in EDGE_TYPES:
         assert f"CREATE INDEX IF NOT EXISTS ON {edge_type} (edge_key) NOTUNIQUE" in commands
+    for vertex_type in VERTEX_TYPES:
+        assert f"CREATE INDEX IF NOT EXISTS ON {vertex_type} (id) UNIQUE" in commands
+    for vertex_type in PROJECT_SCOPED_VERTEX_TYPES:
+        assert f"CREATE INDEX IF NOT EXISTS ON {vertex_type} (project_id) NOTUNIQUE" in commands
     assert "CREATE INDEX IF NOT EXISTS ON KnowledgeChunk (item_id) NOTUNIQUE" in commands
     assert "CREATE INDEX IF NOT EXISTS ON KnowledgeItem (source_id) NOTUNIQUE" in commands
+
+
+def test_list_edges_walks_out_edges_once():
+    service_edge = {
+        "rid": "#50:1",
+        "relationship": "SERVICE_DEPENDS_ON_SERVICE",
+        "from_id": "p:api",
+        "to_id": "p:db",
+    }
+    repo_edge = {
+        "rid": "#51:1",
+        "relationship": "ORG_HAS_REPO",
+        "from_id": "org:1",
+        "to_id": "repo:p",
+    }
+    client = FakeClient({"FROM Service WHERE project_id": [service_edge]})
+    store = ArcadeDBGraphStore(client)
+
+    deps = store.list_edges("p", "SERVICE_DEPENDS_ON_SERVICE", limit=50)
+    assert deps == [
+        {"relationship": "SERVICE_DEPENDS_ON_SERVICE", "from_id": "p:api", "to_id": "p:db"}
+    ]
+    assert all("outE('SERVICE_DEPENDS_ON_SERVICE')" in q[0] for q in client.queries)
+    assert client.queries[0][1]["limit"] == 50
+
+    client = FakeClient({"FROM Repository WHERE project_id": [repo_edge]})
+    store = ArcadeDBGraphStore(client)
+    org_repos = store.list_edges("p", "ORG_HAS_REPO", limit=25)
+    assert org_repos == [{"relationship": "ORG_HAS_REPO", "from_id": "org:1", "to_id": "repo:p"}]
+    repo_queries = [q for q in client.queries if "FROM Repository " in q[0]]
+    assert repo_queries and all("inE('ORG_HAS_REPO')" in q[0] for q in repo_queries)
+
+    client.queries.clear()
+    store.list_edges("p", limit=100)
+    non_repo_queries = [q for q in client.queries if "FROM Repository " not in q[0]]
+    assert all("outE()" in q[0] and "bothE()" not in q[0] for q in non_repo_queries)
+    assert all(q[1]["limit"] <= 100 for q in non_repo_queries)
+
+
+def test_initialize_ignores_existing_schema_errors():
+    class ExistingSchemaClient:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def ensure_database(self) -> None:
+            return None
+
+        def command(
+            self, command: str, params: dict[str, Any] | None = None, language: str = "sql"
+        ):
+            self.calls += 1
+            if "CREATE PROPERTY" in command:
+                raise RuntimeError("Property already defined")
+            if "CREATE INDEX" in command:
+                raise RuntimeError("Index already exists")
+            return []
+
+    client = ExistingSchemaClient()
+    ArcadeDBGraphStore(client).initialize()
+    assert client.calls == len(schema_commands())
+
+    class FailingClient(ExistingSchemaClient):
+        def command(
+            self, command: str, params: dict[str, Any] | None = None, language: str = "sql"
+        ):
+            raise RuntimeError("disk full")
+
+    with pytest.raises(RuntimeError, match="disk full"):
+        ArcadeDBGraphStore(FailingClient()).initialize()

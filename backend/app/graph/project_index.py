@@ -79,7 +79,7 @@ class PreparedChunks:
     vector_ok: np.ndarray  # bool: row holds an embedding of the matrix's width
     models: list[str]
     # traversal's view of the project, filled on first use
-    graph: tuple[list[dict[str, Any]], list[dict[str, Any]]] | None = None
+    graph: tuple[list[Any], list[Any]] | None = None
     graph_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
     @classmethod
@@ -129,6 +129,18 @@ class PreparedChunks:
         """Memory in chunk-equivalents, counting the traversal graph once built."""
         graph_items = sum(len(part) for part in self.graph) if self.graph else 0
         return len(self.records) + graph_items // GRAPH_ITEMS_PER_CHUNK
+
+
+class ProjectTooLargeToIndex(RuntimeError):
+    """The project has more chunks than the API can hold in memory to rank."""
+
+    def __init__(self, project_id: str, chunks: int, limit: int) -> None:
+        super().__init__(
+            f"Project {project_id} has {chunks:,} chunks; the in-memory index holds "
+            f"at most {limit:,} per project."
+        )
+        self.project_id = project_id
+        self.chunks = chunks
 
 
 @dataclass

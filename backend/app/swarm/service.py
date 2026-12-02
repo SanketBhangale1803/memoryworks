@@ -22,6 +22,7 @@ from typing import Any
 from app.core.database import connect, new_id, rows, utcnow
 from app.governance import ScopeService
 from app.graph.base import GraphEvidence
+from app.graph.project_index import ProjectTooLargeToIndex
 from app.hcag_adapter import HCAGAdapter
 from app.hcag_adapter.models import RouteResult
 from app.intelligence.trust import detect_contradictions
@@ -304,6 +305,15 @@ class ContextActivationSwarm:
                         "team_allow_list" if allowed_team_ids is not None else "workspace_admin"
                     ),
                 },
+            )
+        except ProjectTooLargeToIndex as exc:
+            return AgentReport(
+                agent=agent,
+                role=role,
+                project_id=project_id,
+                status="too_large",
+                latency_ms=round((monotonic() - started) * 1000),
+                error=str(exc),
             )
         except Exception as exc:
             return AgentReport(

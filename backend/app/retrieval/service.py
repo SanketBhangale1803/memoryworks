@@ -1516,7 +1516,9 @@ class RetrievalService:
                 job_timeout_seconds=effective_job_timeout,
             )
             timed_out_jobs = [r for r in candidate_reports if r.status == "timeout"]
-            if timed_out_jobs:
+            if any(r.status == "too_large" for r in candidate_reports):
+                timed_out_sources.append(f"{project['name']} (too large to search yet)")
+            elif timed_out_jobs:
                 timed_out_sources.append(f"{project['name']} (partial)")
             if on_event and len(project_ids) > 1:
                 _emit(on_event, "ping", {})

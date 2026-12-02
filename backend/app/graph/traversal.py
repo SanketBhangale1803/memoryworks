@@ -11,6 +11,8 @@ from __future__ import annotations
 import json
 import re
 from collections import deque
+from collections.abc import Mapping
+from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from typing import Any
 
@@ -154,31 +156,47 @@ def query_terms(query: str) -> tuple[set[str], set[str]]:
     return terms, anchors
 
 
+def searchable_text(node: Mapping[str, Any]) -> str:
+    """Join and casefold the fields seed matching inspects on a graph node."""
+    return " ".join(
+        str(node.get(field) or "") for field in SEED_FIELDS if node.get(field)
+    ).casefold()
+
+
 def find_traversal_hits(
-    nodes: list[dict[str, Any]],
-    edges: list[dict[str, Any]],
+    nodes: list[Any],
+    edges: list[Any],
     query: str,
     *,
     max_hops: int,
     limit: int,
+    chunk_ids: AbstractSet[str] | None = None,
 ) -> list[TraversalHit]:
     max_hops = max(1, min(max_hops, 5))
     terms, anchors = query_terms(query)
     if not terms and not anchors:
         return []
 
-    by_id = {str(node.get("id") or ""): node for node in nodes if str(node.get("id") or "")}
-    chunk_ids = {
-        node_id
-        for node_id, node in by_id.items()
-        if str(node.get("node_type") or "") == "KnowledgeChunk"
-    }
+    valid_nodes: set[str] = set(chunk_ids) if chunk_ids else set()
+    resolved_chunk_ids: set[str] = set(chunk_ids) if chunk_ids else set()
     seeds: list[tuple[float, str, str]] = []
-    for node_id, node in by_id.items():
-        node_type = str(node.get("node_type") or "")
-        if node_type in {"KnowledgeChunk", "KnowledgeItem", "ContextEnvelope"}:
+    for node in nodes:
+        if isinstance(node, tuple):
+            node_id, node_type, searchable = node
+        else:
+            node_id = str(node.get("id") or "")
+            node_type = str(node.get("node_type") or "")
+            searchable = ""
+        if not node_id:
             continue
-        searchable = " ".join(str(node.get(field) or "") for field in SEED_FIELDS).casefold()
+        valid_nodes.add(node_id)
+        if node_type == "KnowledgeChunk":
+            resolved_chunk_ids.add(node_id)
+            continue
+        if node_type in {"KnowledgeItem", "ContextEnvelope"}:
+            continue
+        if not isinstance(node, tuple):
+            searchable = searchable_text(node)
         anchor_hits = sum(anchor in searchable for anchor in anchors)
         term_hits = sum(_term_match(term, searchable) for term in terms)
         if not anchor_hits and not term_hits:
@@ -190,56 +208,70 @@ def find_traversal_hits(
     if not seeds:
         return []
 
-    adjacency: dict[str, list[tuple[str, dict[str, Any]]]] = {}
+    adjacency: dict[str, list[tuple[str, str, bool]]] = {}
     for edge in edges:
-        relationship = str(edge.get("relationship") or "")
-        if relationship not in CONTEXT_RELATIONSHIPS:
+        if isinstance(edge, tuple):
+            from_id, to_id, relationship = edge
+        else:
+            relationship = str(edge.get("relationship") or "")
+            from_id = str(edge.get("from_id") or "")
+            to_id = str(edge.get("to_id") or "")
+        if relationship not in CONTEXT_RELATIONSHIPS or not from_id or not to_id:
             continue
-        from_id = str(edge.get("from_id") or "")
-        to_id = str(edge.get("to_id") or "")
-        if not from_id or not to_id:
-            continue
-        forward = {
-            "from_id": from_id,
-            "to_id": to_id,
-            "relationship": relationship,
-            "direction": "forward",
-        }
-        reverse = {
-            "from_id": to_id,
-            "to_id": from_id,
-            "relationship": relationship,
-            "direction": "reverse",
-        }
-        adjacency.setdefault(from_id, []).append((to_id, forward))
-        adjacency.setdefault(to_id, []).append((from_id, reverse))
+        adjacency.setdefault(from_id, []).append((to_id, relationship, True))
+        adjacency.setdefault(to_id, []).append((from_id, relationship, False))
 
-    best: dict[str, TraversalHit] = {}
+    best: dict[
+        str, tuple[float, str, str, str, float, int, tuple[tuple[str, str, str, bool], ...]]
+    ] = {}
     for seed_score, seed_id, seed_type in seeds:
-        queue = deque([(seed_id, 0, tuple())])
+        queue: deque[tuple[str, int, tuple[tuple[str, str, str, bool], ...]]] = deque(
+            [(seed_id, 0, ())]
+        )
         visited = {seed_id}
         while queue:
             node_id, hops, path = queue.popleft()
-            if node_id in chunk_ids and hops:
-                hit = TraversalHit(node_id, seed_id, seed_type, seed_score, hops, path)
+            if node_id in resolved_chunk_ids and hops:
+                score = seed_score * 8.0 + max(0, 4 - hops) * 3.0
                 current = best.get(node_id)
-                if current is None or hit.score > current.score:
-                    best[node_id] = hit
+                if current is None or score > current[0]:
+                    best[node_id] = (score, node_id, seed_id, seed_type, seed_score, hops, path)
                 continue
             if hops >= max_hops:
                 continue
-            for target_id, edge in adjacency.get(node_id, []):
-                if target_id in visited or target_id not in by_id:
+            for target_id, relationship, is_forward in adjacency.get(node_id, ()):
+                if target_id in visited or target_id not in valid_nodes:
                     continue
                 visited.add(target_id)
-                queue.append((target_id, hops + 1, (*path, edge)))
+                queue.append(
+                    (target_id, hops + 1, (*path, (node_id, target_id, relationship, is_forward)))
+                )
 
-    return sorted(best.values(), key=lambda value: value.score, reverse=True)[:limit]
+    top = sorted(best.values(), key=lambda value: value[0], reverse=True)[:limit]
+    return [
+        TraversalHit(
+            chunk_id=chunk_id,
+            seed_id=seed_id,
+            seed_type=seed_type,
+            seed_score=seed_score,
+            hops=hops,
+            path=tuple(
+                {
+                    "from_id": step_from,
+                    "to_id": step_to,
+                    "relationship": step_rel,
+                    "direction": "forward" if is_forward else "reverse",
+                }
+                for step_from, step_to, step_rel, is_forward in raw_path
+            ),
+        )
+        for _, chunk_id, seed_id, seed_type, seed_score, hops, raw_path in top
+    ]
 
 
 def evidence_from_hits(
     hits: list[TraversalHit],
-    chunks: dict[str, dict[str, Any]],
+    chunks: Mapping[str, dict[str, Any]],
 ) -> list[GraphEvidence]:
     output: list[GraphEvidence] = []
     for hit in hits:

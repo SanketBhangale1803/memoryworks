@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
+import sys
 import threading
 from collections import Counter
 from collections.abc import Iterator
+from collections.abc import Set as AbstractSet
 from contextlib import contextmanager, suppress
 from typing import Any
 
@@ -12,16 +15,46 @@ from .arcade_client import ArcadeClient
 from .base import GraphEvidence, GraphStore
 from .graph_ranker import _tokens, rank_prepared, rank_records
 from .migrations import schema_commands
-from .project_index import PreparedChunks, project_indexes
+from .project_index import (
+    PreparedChunks,
+    ProjectTooLargeToIndex,
+    project_indexes,
+    project_version,
+)
 from .schema import EDGE_TYPES, PROJECT_SCOPED_VERTEX_TYPES, VERTEX_TYPES
-from .traversal import evidence_from_hits, find_traversal_hits
+from .traversal import (
+    CONTEXT_RELATIONSHIPS,
+    SEED_FIELDS,
+    evidence_from_hits,
+    find_traversal_hits,
+    searchable_text,
+)
 
-__all__ = ["ArcadeDBGraphStore", "rank_records"]
+__all__ = ["ArcadeDBGraphStore", "ProjectTooLargeToIndex", "rank_records"]
+
+logger = logging.getLogger(__name__)
 
 
 # A parameter reference in a statement, renamed per statement when several are
 # sent as one script so their parameters cannot collide.
 _PARAM = re.compile(r"(?<![:\w]):([A-Za-z_]\w*)")
+
+# Fields read by traversal seed matching (find_traversal_hits).
+_TRAVERSAL_SEED_FIELDS = ",".join(SEED_FIELDS)
+# KnowledgeItem and ContextEnvelope are never seed candidates in traversal;
+# traversal only needs their id for path reachability.
+_TRAVERSAL_ID_ONLY_TYPES = frozenset({"KnowledgeItem", "ContextEnvelope"})
+# Non-project-scoped vertex types reached from project-scoped owners.
+_SCOPED_SHARED_TYPES = (
+    ("Language", "File", "FILE_WRITTEN_IN_LANGUAGE"),
+    ("Dependency", "Package", "PACKAGE_HAS_DEPENDENCY"),
+)
+# Project-scoped vertex types ordered with Project keyed on id.
+_PROJECT_EDGE_SOURCES: tuple[tuple[str, str], ...] = (("Project", "id"),) + tuple(
+    (vertex_type, "project_id")
+    for vertex_type in PROJECT_SCOPED_VERTEX_TYPES
+    if vertex_type != "Project"
+)
 
 
 class _WriteBatch:
@@ -39,6 +72,8 @@ class ArcadeDBGraphStore(GraphStore):
     def __init__(self, client: ArcadeClient | None = None):
         self.client = client or ArcadeClient()
         self._local = threading.local()
+        # project id -> (project version, chunk count) for projects over the cap
+        self._too_large: dict[str, tuple[tuple[Any, ...], int]] = {}
 
     @contextmanager
     def batch(self) -> Iterator[None]:
@@ -109,7 +144,8 @@ class ArcadeDBGraphStore(GraphStore):
             try:
                 self.client.command(command)
             except Exception as exc:
-                if "already exists" not in str(exc).lower():
+                message = str(exc).lower()
+                if "already exists" not in message and "already defined" not in message:
                     raise
 
     def _upsert(self, vertex_type: str, payload: dict[str, Any]) -> None:
@@ -324,6 +360,23 @@ class ArcadeDBGraphStore(GraphStore):
     )
 
     def _load_chunks(self, project_id: str) -> list[dict[str, Any]]:
+        from app.core.config import settings
+
+        limit = settings.graph_index_max_project_chunks
+        version = project_version(project_id)
+        known = self._too_large.get(project_id)
+        if known and known[0] == version and known[1] > limit:
+            # Counting took ~2s on the 48k-chunk repository; once per change is enough.
+            raise ProjectTooLargeToIndex(project_id, known[1], limit)
+        counted = self.client.query(
+            "SELECT count(*) AS n FROM KnowledgeChunk WHERE project_id=:project_id",
+            {"project_id": project_id},
+        )
+        total = int((counted[0] if counted else {}).get("n") or 0)
+        if total > limit:
+            # Checked before any page is read: loading it is what runs out of memory.
+            self._too_large[project_id] = (version, total)
+            raise ProjectTooLargeToIndex(project_id, total, limit)
         records: list[dict[str, Any]] = []
         while True:
             page = self.client.query(
@@ -352,9 +405,75 @@ class ArcadeDBGraphStore(GraphStore):
         projects = rows(
             "SELECT project_id, COUNT(*) AS n FROM knowledge_items GROUP BY project_id ORDER BY n"
         )
+        prepared = 0
         for project in projects:
-            self._prepared(project["project_id"])
-        return len(projects)
+            try:
+                self._prepared(project["project_id"])
+            except ProjectTooLargeToIndex as exc:
+                logger.warning("Not indexing in memory: %s", exc)
+                continue
+            prepared += 1
+        return prepared
+
+    def _load_traversal_nodes(
+        self,
+        project_id: str,
+        limit: int = 100_000,
+        id_pool: dict[str, str] | None = None,
+    ) -> tuple[list[tuple[str, str, str]], set[str], bool]:
+        """Load compact (id, type, searchable_text) tuples for graph traversal."""
+        nodes: list[tuple[str, str, str]] = []
+        active_types: set[str] = set()
+        truncated = False
+
+        for vertex_type, key in _PROJECT_EDGE_SOURCES:
+            if vertex_type == "KnowledgeChunk":
+                continue
+            remaining = limit - len(nodes)
+            if remaining <= 0:
+                truncated = True
+                break
+            id_only = vertex_type in _TRAVERSAL_ID_ONLY_TYPES
+            fields = "id" if id_only else _TRAVERSAL_SEED_FIELDS
+            records = self.client.query(
+                f"SELECT {fields} FROM {vertex_type} WHERE {key}=:project_id LIMIT :limit",
+                {"project_id": project_id, "limit": remaining},
+            )
+            if not records:
+                continue
+            active_types.add(vertex_type)
+            interned_type = sys.intern(vertex_type)
+            for record in records:
+                raw_id = str(record.get("id") or "")
+                if not raw_id:
+                    continue
+                node_id = id_pool.setdefault(raw_id, raw_id) if id_pool is not None else raw_id
+                searchable = "" if id_only else searchable_text(record)
+                nodes.append((node_id, interned_type, searchable))
+                if len(nodes) >= limit:
+                    truncated = True
+                    return nodes, active_types, truncated
+
+        for shared_type, owner_type, rel in _SCOPED_SHARED_TYPES:
+            if not truncated and owner_type not in active_types:
+                continue
+            records = self.client.query(
+                f"SELECT DISTINCT id, name FROM (SELECT expand(out('{rel}')) "
+                f"FROM {owner_type} WHERE project_id=:project_id) LIMIT 10000",
+                {"project_id": project_id},
+            )
+            if not records:
+                continue
+            interned_type = sys.intern(shared_type)
+            seen_shared: set[str] = set()
+            for record in records:
+                raw_id = str(record.get("id") or "")
+                if not raw_id or raw_id in seen_shared:
+                    continue
+                seen_shared.add(raw_id)
+                node_id = id_pool.setdefault(raw_id, raw_id) if id_pool is not None else raw_id
+                nodes.append((node_id, interned_type, searchable_text(record)))
+        return nodes, active_types, truncated
 
     def traverse_context(
         self,
@@ -369,31 +488,49 @@ class ArcadeDBGraphStore(GraphStore):
         with prepared.graph_lock:
             if prepared.graph is None:
                 built = True
-                # Chunk nodes come from the prepared index, without embeddings;
-                # everything else is read once per change of the project.
-                nodes = self.list_nodes(project_id, limit=100_000, exclude={"KnowledgeChunk"})
-                nodes.extend(
-                    {"node_type": "KnowledgeChunk", **record} for record in prepared.records
+                # Chunk records already live in prepared.records (without embeddings);
+                # only non-chunk nodes and compact edges are cached in prepared.graph.
+                id_pool: dict[str, str] = {}
+                for record in prepared.records:
+                    raw_id = record.get("id")
+                    if raw_id:
+                        chunk_id = str(raw_id)
+                        id_pool.setdefault(chunk_id, chunk_id)
+                nodes, active_types, truncated = self._load_traversal_nodes(
+                    project_id, limit=100_000, id_pool=id_pool
                 )
-                for vertex_type in ("Language", "Dependency"):
-                    records = self.client.query(f"SELECT FROM {vertex_type} LIMIT 10000")
-                    nodes.extend({"node_type": vertex_type, **dict(record)} for record in records)
-                prepared.graph = (nodes, self.list_edges(project_id, limit=100_000))
+                if prepared.records:
+                    active_types.add("KnowledgeChunk")
+                edges = self._list_edges(
+                    project_id,
+                    limit=100_000,
+                    vertex_types=None if truncated else active_types,
+                    include_inbound_repo=False,
+                    relationships=CONTEXT_RELATIONSHIPS,
+                    compact=True,
+                    id_pool=id_pool,
+                )
+                prepared.graph = (nodes, edges)
         if built:
             # The graph can outweigh the chunks; count it against the cache cap.
             project_indexes.rebalance()
         nodes, edges = prepared.graph
+        chunk_ids = {str(record.get("id") or "") for record in prepared.records if record.get("id")}
         hits = find_traversal_hits(
             nodes,
             edges,
             query,
             max_hops=max_hops,
             limit=limit,
+            chunk_ids=chunk_ids,
         )
+        if not hits:
+            return []
+        hit_ids = {hit.chunk_id for hit in hits}
         chunks = {
-            str(node.get("id") or ""): node
-            for node in nodes
-            if node.get("node_type") == "KnowledgeChunk"
+            str(record.get("id") or ""): record
+            for record in prepared.records
+            if str(record.get("id") or "") in hit_ids
         }
         return evidence_from_hits(hits, chunks)
 
@@ -435,9 +572,11 @@ class ArcadeDBGraphStore(GraphStore):
                 counts[vertex_type] = value
         return counts
 
-    def edge_counts(self, project_id: str | None = None) -> dict[str, int]:
+    def edge_counts(
+        self, project_id: str | None = None, *, vertex_types: AbstractSet[str] | None = None
+    ) -> dict[str, int]:
         if project_id:
-            edges = self.list_edges(project_id, limit=5000)
+            edges = self._list_edges(project_id, limit=5000, vertex_types=vertex_types)
             counts = Counter(edge["relationship"] for edge in edges)
             return dict(sorted(counts.items()))
         counts: dict[str, int] = {}
@@ -450,7 +589,7 @@ class ArcadeDBGraphStore(GraphStore):
 
     def graph_summary(self, project_id: str) -> dict[str, Any]:
         nodes = self.node_counts(project_id)
-        edges = self.edge_counts(project_id)
+        edges = self.edge_counts(project_id, vertex_types=set(nodes))
         services = self.client.query(
             "SELECT name,id FROM Service WHERE project_id=:project_id ORDER BY name LIMIT 100",
             {"project_id": project_id},
@@ -501,49 +640,89 @@ class ArcadeDBGraphStore(GraphStore):
                     return output
         return output
 
+    def _list_edges(
+        self,
+        project_id: str,
+        edge_type: str | None = None,
+        limit: int = 200,
+        *,
+        vertex_types: AbstractSet[str] | None = None,
+        include_inbound_repo: bool = True,
+        relationships: AbstractSet[str] | None = None,
+        compact: bool = False,
+        id_pool: dict[str, str] | None = None,
+    ) -> list[Any]:
+        """Edges touching the project's vertices, walked out via indexed project_id."""
+        if edge_type and edge_type not in EDGE_TYPES:
+            return []
+        if limit <= 0:
+            return []
+
+        if vertex_types is not None:
+            sources = [(vt, key) for vt, key in _PROJECT_EDGE_SOURCES if vt in vertex_types]
+        else:
+            sources = list(_PROJECT_EDGE_SOURCES)
+
+        output: list[Any] = []
+        seen: set[str] = set()
+        for vertex_type, key in sources:
+            remaining = limit - len(output)
+            if remaining <= 0:
+                break
+            if edge_type == "ORG_HAS_REPO" and vertex_type == "Repository":
+                expand = "inE('ORG_HAS_REPO')"
+            elif edge_type:
+                expand = f"outE('{edge_type}')"
+            elif vertex_type == "Repository" and include_inbound_repo:
+                expand = "bothE()"
+            else:
+                expand = "outE()"
+            query_limit = 2 * remaining if expand == "bothE()" else remaining
+            records = self.client.query(
+                "SELECT @rid AS rid, @type AS relationship, @out.id AS from_id, "
+                f"@in.id AS to_id FROM (SELECT expand({expand}) FROM {vertex_type} "
+                f"WHERE {key}=:project_id) LIMIT :limit",
+                {"project_id": project_id, "limit": query_limit},
+            )
+            for record in records:
+                rid = str(record.get("rid") or "")
+                if rid:
+                    if rid in seen:
+                        continue
+                    seen.add(rid)
+                relationship = str(record.get("relationship") or "")
+                if relationships is not None and relationship not in relationships:
+                    continue
+                if compact:
+                    from_id = str(record.get("from_id") or "")
+                    to_id = str(record.get("to_id") or "")
+                    if not from_id or not to_id:
+                        continue
+                    if id_pool is not None:
+                        from_id = id_pool.get(from_id, from_id)
+                        to_id = id_pool.get(to_id, to_id)
+                    output.append((from_id, to_id, sys.intern(relationship)))
+                else:
+                    output.append(
+                        {
+                            "relationship": record.get("relationship"),
+                            "from_id": record.get("from_id"),
+                            "to_id": record.get("to_id"),
+                        }
+                    )
+                if len(output) >= limit:
+                    return output
+        return output
+
     def list_edges(
         self, project_id: str, edge_type: str | None = None, limit: int = 200
     ) -> list[dict[str, Any]]:
         """Edges touching the project's vertices (and the project itself).
 
         Walked out from the project's vertices, which are indexed by project_id.
-        This used to MATCH every edge of every type and filter on either end,
-        which no index can serve: ~95 full scans per call, and answers paid for
-        every other workspace's graph.
+        Using outE() avoids visiting intra-project edges from both endpoints.
         """
-        if edge_type and edge_type not in EDGE_TYPES:
-            return []
-        expand = f"bothE('{edge_type}')" if edge_type else "bothE()"
-        sources = [("Project", "id")] + [
-            (vertex_type, "project_id")
-            for vertex_type in PROJECT_SCOPED_VERTEX_TYPES
-            if vertex_type != "Project"
-        ]
-        output: list[dict[str, Any]] = []
-        seen: set[str] = set()
-        for vertex_type, key in sources:
-            records = self.client.query(
-                "SELECT @rid AS rid, @type AS relationship, @out.id AS from_id, "
-                f"@in.id AS to_id FROM (SELECT expand({expand}) FROM {vertex_type} "
-                f"WHERE {key}=:project_id) LIMIT :limit",
-                # An edge between two project vertices is reached from both ends.
-                {"project_id": project_id, "limit": 2 * (limit - len(output))},
-            )
-            for record in records:
-                rid = str(record.get("rid") or "")
-                if rid in seen:
-                    continue
-                seen.add(rid)
-                output.append(
-                    {
-                        "relationship": record.get("relationship"),
-                        "from_id": record.get("from_id"),
-                        "to_id": record.get("to_id"),
-                    }
-                )
-                if len(output) >= limit:
-                    return output
-        return output
+        return self._list_edges(project_id, edge_type=edge_type, limit=limit)
 
     def service_graph(self, project_id: str, service_name: str) -> dict[str, Any]:
         service_id = f"{project_id}:{service_name}"

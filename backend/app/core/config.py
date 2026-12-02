@@ -75,8 +75,12 @@ class Settings(BaseSettings):
 
     graph_backend: str = "arcadedb"
     # Chunks held prepared in memory for ranking (app/graph/project_index.py),
-    # ~15 KB each: 40,000 is about 600 MB.
+    # ~30 KB each as measured in production (2026-12-02).
     graph_index_max_chunks: int = 40_000
+    # A single project larger than this is not loaded into memory at all: at
+    # 48,084 chunks one repository needed ~1.4 GB and ran the API out of
+    # memory. Answers skip it and say so until retrieval runs in the database.
+    graph_index_max_project_chunks: int = 25_000
     arcadedb_host: str = "localhost"
     arcadedb_port: int = 2480
     arcadedb_user: str = "root"
