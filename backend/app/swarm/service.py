@@ -112,9 +112,12 @@ class ContextActivationSwarm:
         ]
         reports: list[AgentReport] = []
         deadline = monotonic() + job_timeout_seconds
-        with ThreadPoolExecutor(
+        # Not a ``with`` block: leaving one waits for every job, so a timed-out
+        # job used to hold the answer (and its memory) until it finished anyway.
+        executor = ThreadPoolExecutor(
             max_workers=len(jobs), thread_name_prefix="context-activation"
-        ) as executor:
+        )
+        try:
             futures = {
                 executor.submit(self._run_agent, project_id, allowed_team_ids, job): job
                 for job in jobs
@@ -161,6 +164,8 @@ class ContextActivationSwarm:
                         error=f"Retrieval timed out after {job_timeout_seconds:.0f}s",
                     )
                 )
+        finally:
+            executor.shutdown(wait=False, cancel_futures=True)
         return sorted(reports, key=lambda report: report.agent)
 
     def specialist_report(

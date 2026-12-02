@@ -25,7 +25,7 @@ services:
     build:
       context: backend
     restart: unless-stopped
-    # Holds the per-project ranking indexes (~15 KB a chunk, capped by GRAPH_INDEX_MAX_CHUNKS).
+    # Holds the per-project ranking indexes (~30 KB a chunk, capped by GRAPH_INDEX_MAX_CHUNKS).
     mem_limit: 2300m
     env_file: ${ORGMEMORY_ENV_FILE:-.env.production}
     environment: &backend-env

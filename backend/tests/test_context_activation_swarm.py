@@ -242,6 +242,7 @@ def test_swarm_returns_partial_results_when_one_job_times_out(graph, monkeypatch
     swarm = ContextActivationSwarm(hcag)
     route = hcag.route_query(project_id, "What does this service do?")
 
+    started = time.monotonic()
     reports = swarm.collect_project(
         project_id,
         "What does this service do?",
@@ -249,6 +250,9 @@ def test_swarm_returns_partial_results_when_one_job_times_out(graph, monkeypatch
         allowed_team_ids=None,
         job_timeout_seconds=0.5,
     )
+    # The answer moves on at the timeout; it does not wait for the slow job
+    # (it used to, which held a workspace answer for a minute in production).
+    assert time.monotonic() - started < 1.5
 
     statuses = {r.agent: r.status for r in reports}
     assert statuses["graph_forager"] == "timeout"

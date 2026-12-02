@@ -365,8 +365,10 @@ class ArcadeDBGraphStore(GraphStore):
         limit: int = 12,
     ) -> list[GraphEvidence]:
         prepared = self._prepared(project_id)
+        built = False
         with prepared.graph_lock:
             if prepared.graph is None:
+                built = True
                 # Chunk nodes come from the prepared index, without embeddings;
                 # everything else is read once per change of the project.
                 nodes = self.list_nodes(project_id, limit=100_000, exclude={"KnowledgeChunk"})
@@ -377,6 +379,9 @@ class ArcadeDBGraphStore(GraphStore):
                     records = self.client.query(f"SELECT FROM {vertex_type} LIMIT 10000")
                     nodes.extend({"node_type": vertex_type, **dict(record)} for record in records)
                 prepared.graph = (nodes, self.list_edges(project_id, limit=100_000))
+        if built:
+            # The graph can outweigh the chunks; count it against the cache cap.
+            project_indexes.rebalance()
         nodes, edges = prepared.graph
         hits = find_traversal_hits(
             nodes,

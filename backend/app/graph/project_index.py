@@ -11,17 +11,18 @@ Here a project's chunks are loaded once, in pages, and prepared once: tokens,
 document frequencies, and the embeddings as one float32 matrix. Every ranking
 call in a question, and later questions, reuse it. An entry is keyed by the
 project's knowledge-item count and newest timestamp in SQLite, so a worker's
-import (another process) is picked up on the next question, and expires after
-``TTL_SECONDS`` as a backstop for in-place re-indexing. The cache holds at most
-``GRAPH_INDEX_MAX_CHUNKS`` chunks, least recently used first out, and only one build per
-project runs at a time.
+import (another process) is picked up on the next question. Nothing rebuilds an
+unchanged project: a timed rebuild held two copies of the largest repository at
+once and, on 2026-12-02, pushed the API past its memory limit mid-answer. The
+cache holds at most ``GRAPH_INDEX_MAX_CHUNKS`` chunk-equivalents (traversal
+graphs included), least recently used first out, and only one build per project
+runs at a time.
 """
 
 from __future__ import annotations
 
 import json
 import threading
-import time
 from collections import Counter, OrderedDict
 from collections.abc import Callable
 from contextlib import suppress
@@ -30,10 +31,27 @@ from typing import Any
 
 import numpy as np
 
-# ~15 KB per chunk in memory once prepared (text, tokens, metadata, a 384-d
-# float32 vector), so the default cap holds about 600 MB. Set it with
-# GRAPH_INDEX_MAX_CHUNKS to suit the server's memory.
-TTL_SECONDS = 600
+# Measured in production (2026-12-02): ~30 KB resident per prepared chunk (text,
+# tokens, metadata, a 384-d float32 vector) and ~1 KB per traversal graph node
+# or edge, so GRAPH_ITEMS_PER_CHUNK graph items weigh as much as a chunk.
+# Set GRAPH_INDEX_MAX_CHUNKS to suit the server's memory.
+GRAPH_ITEMS_PER_CHUNK = 30
+
+
+def release_freed_memory() -> None:
+    """Hand memory freed after a build back to the OS (glibc keeps it otherwise).
+
+    Parsing a large project's embeddings leaves ~70 MB of freed but resident
+    heap behind; on a memory-capped container that is the margin that matters.
+    """
+    import ctypes
+    import gc
+    import sys
+
+    gc.collect()
+    if sys.platform.startswith("linux"):
+        with suppress(OSError, AttributeError):
+            ctypes.CDLL("libc.so.6").malloc_trim(0)
 
 
 def _json_value(value: Any, fallback: Any) -> Any:
@@ -106,11 +124,16 @@ class PreparedChunks:
     def __len__(self) -> int:
         return len(self.records)
 
+    @property
+    def weight(self) -> int:
+        """Memory in chunk-equivalents, counting the traversal graph once built."""
+        graph_items = sum(len(part) for part in self.graph) if self.graph else 0
+        return len(self.records) + graph_items // GRAPH_ITEMS_PER_CHUNK
+
 
 @dataclass
 class _Entry:
     version: tuple[Any, ...]
-    built_at: float
     chunks: PreparedChunks
 
 
@@ -126,11 +149,10 @@ def project_version(project_id: str) -> tuple[Any, ...]:
 
 
 class ProjectIndexCache:
-    def __init__(self, max_chunks: int | None = None, ttl_seconds: float = TTL_SECONDS) -> None:
+    def __init__(self, max_chunks: int | None = None) -> None:
         from app.core.config import settings
 
         self.max_chunks = max_chunks if max_chunks is not None else settings.graph_index_max_chunks
-        self.ttl_seconds = ttl_seconds
         self._entries: OrderedDict[str, _Entry] = OrderedDict()
         self._lock = threading.Lock()
         self._building: dict[str, threading.Lock] = {}
@@ -170,9 +192,10 @@ class ProjectIndexCache:
                 return cached
             chunks = PreparedChunks.build(load(), tokens)
             with self._lock:
-                self._entries[project_id] = _Entry(version, time.monotonic(), chunks)
+                self._entries[project_id] = _Entry(version, chunks)
                 self._entries.move_to_end(project_id)
                 self._evict()
+            release_freed_memory()
             return chunks
 
     def _rebuild_in_background(
@@ -195,20 +218,22 @@ class ProjectIndexCache:
     def _fresh(self, project_id: str, version: tuple[Any, ...]) -> PreparedChunks | None:
         with self._lock:
             entry = self._entries.get(project_id)
-            if (
-                entry
-                and entry.version == version
-                and time.monotonic() - entry.built_at < self.ttl_seconds
-            ):
+            if entry and entry.version == version:
                 self._entries.move_to_end(project_id)
                 return entry.chunks
         return None
 
+    def rebalance(self) -> None:
+        """Re-apply the memory cap after an entry grew (its traversal graph was built)."""
+        with self._lock:
+            self._evict()
+        release_freed_memory()
+
     def _evict(self) -> None:
-        total = sum(len(entry.chunks) for entry in self._entries.values())
+        total = sum(entry.chunks.weight for entry in self._entries.values())
         while total > self.max_chunks and len(self._entries) > 1:
             _, oldest = self._entries.popitem(last=False)
-            total -= len(oldest.chunks)
+            total -= oldest.chunks.weight
 
     def invalidate(self, project_id: str | None = None) -> None:
         with self._lock:

@@ -14,7 +14,7 @@ from typing import Any
 from app.core.database import connect, utcnow
 from app.graph.arcadedb_store import ArcadeDBGraphStore
 from app.graph.graph_ranker import _tokens
-from app.graph.project_index import ProjectIndexCache
+from app.graph.project_index import GRAPH_ITEMS_PER_CHUNK, ProjectIndexCache
 
 
 def _chunk(chunk_id: str, text: str) -> dict[str, Any]:
@@ -72,6 +72,40 @@ def test_the_least_recently_used_projects_leave_first(graph):
         cache.get(name, lambda: [_chunk("a", "one"), _chunk("b", "two")], _tokens)
     # 2 chunks each with room for 3: only the newest project fits
     assert list(cache._entries) == ["prj_z"]
+
+
+def test_an_unchanged_project_is_never_rebuilt(graph, monkeypatch):
+    """A timed rebuild of an unchanged project held two copies of the largest
+    repository at once and ran the API out of memory (2026-12-02)."""
+    cache = ProjectIndexCache(max_chunks=1000)
+    _add_item("prj_still", "item_1")
+    loads: list[int] = []
+
+    def load() -> list[dict[str, Any]]:
+        loads.append(1)
+        return [_chunk("c1", "deploy freeze on fridays")]
+
+    first = cache.get("prj_still", load, _tokens)
+    later = time.monotonic() + 24 * 3600
+    monkeypatch.setattr(time, "monotonic", lambda: later)
+    assert cache.get("prj_still", load, _tokens) is first
+    assert len(loads) == 1
+
+
+def test_a_built_traversal_graph_counts_against_the_cap(graph):
+    cache = ProjectIndexCache(max_chunks=10)
+    for name in ("prj_g1", "prj_g2"):
+        _add_item(name, f"item_{name}")
+        cache.get(name, lambda: [_chunk("a", "one"), _chunk("b", "two")], _tokens)
+    assert list(cache._entries) == ["prj_g1", "prj_g2"]
+
+    # prj_g2 builds a graph worth 10 chunks: 12 chunk-equivalents with its own
+    # chunks, so the least recently used project leaves.
+    prepared = cache._entries["prj_g2"].chunks
+    prepared.graph = ([{}] * (10 * GRAPH_ITEMS_PER_CHUNK), [])
+    cache.rebalance()
+
+    assert list(cache._entries) == ["prj_g2"]
 
 
 def test_chunks_are_loaded_in_pages_past_arcadedbs_row_cap(monkeypatch):
