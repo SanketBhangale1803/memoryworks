@@ -271,6 +271,15 @@ CREATE TABLE IF NOT EXISTS import_approvals (
 );
 CREATE INDEX IF NOT EXISTS idx_import_approvals_pending
   ON import_approvals(workspace_id, status, created_at);
+-- An Ask answer runs to the end even when the page that asked is closed;
+-- the page reads the result here when it comes back (app.core.answer_runs).
+CREATE TABLE IF NOT EXISTS answer_runs (
+  id TEXT PRIMARY KEY, owner_id TEXT NOT NULL, workspace_id TEXT NOT NULL DEFAULT '',
+  question TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'running',
+  steps_json TEXT NOT NULL DEFAULT '[]', result_json TEXT, error TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_answer_runs_created ON answer_runs(created_at);
 CREATE TABLE IF NOT EXISTS ingestion_jobs (
   id TEXT PRIMARY KEY, project_id TEXT, workspace_id TEXT, source TEXT NOT NULL,
   source_ref TEXT NOT NULL, status TEXT NOT NULL, progress INTEGER NOT NULL DEFAULT 0,

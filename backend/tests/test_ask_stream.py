@@ -246,18 +246,20 @@ def test_stream_reports_partial_coverage_when_sources_are_slow(graph, monkeypatc
     assert "Answering from the sources that responded" in slow["detail"]
 
 
-def test_stream_timeout_error_message_is_descriptive(graph, monkeypatch):
-    """When the stream times out, the error message explains what happened
-    and suggests narrowing the search."""
+def test_an_answer_that_outlasts_the_stream_continues_and_can_be_followed(graph, monkeypatch):
+    """The stream ends before a proxy would cut it, but the answer keeps going:
+    the client follows it by id instead of being told it failed."""
+    import threading
     import time
 
-    def infinite_ask(*args, on_event=None, **kwargs):
-        if on_event:
-            on_event("step", {"label": "Searching", "detail": ""})
-        while True:
-            time.sleep(0.5)
+    release = threading.Event()
 
-    monkeypatch.setattr("app.api.routes.retrieval.ask", infinite_ask)
+    def slow_ask(*args, on_event=None, **kwargs):
+        on_event("step", {"label": "Searching", "detail": "every repository"})
+        release.wait(10)
+        return {"answer": "Retries back off exponentially.", "answer_sufficient": True}
+
+    monkeypatch.setattr("app.api.routes.retrieval.ask", slow_ask)
     monkeypatch.setattr(
         "app.core.config.settings.org_memory_answer_stream_timeout_seconds",
         1.0,
@@ -272,7 +274,93 @@ def test_stream_timeout_error_message_is_descriptive(graph, monkeypatch):
                 headers=headers,
             )
         )
+        assert events[-1]["type"] == "continuing"
+        answer_id = events[0]["id"]
+        assert events[-1]["id"] == answer_id
 
-    assert events[-1]["type"] == "error"
-    message = events[-1].get("message", "")
-    assert "took too long" in message.casefold() or "slow" in message.casefold()
+        running = client.get(f"/api/ask/stream/{answer_id}", headers=headers).json()
+        assert running["status"] == "running"
+        assert running["steps"] == [{"label": "Searching", "detail": "every repository"}]
+
+        release.set()
+        deadline = time.monotonic() + 5
+        done = running
+        while done["status"] == "running" and time.monotonic() < deadline:
+            time.sleep(0.05)
+            done = client.get(f"/api/ask/stream/{answer_id}", headers=headers).json()
+
+    assert done["status"] == "done"
+    assert done["answer"]["answer"] == "Retries back off exponentially."
+
+
+def test_closing_the_page_does_not_stop_the_answer(graph, monkeypatch):
+    """Leaving the page dropped the connection and that used to cancel the
+    answer. Only Stop does now; the result is read back when the page returns."""
+    import threading
+    import time
+
+    from app.core import answer_runs, streams
+
+    started = threading.Event()
+    release = threading.Event()
+
+    def ask(*args, on_event=None, **kwargs):
+        on_event("step", {"label": "Searching", "detail": ""})
+        started.set()
+        release.wait(10)
+        on_event("step", {"label": "Checking the answer against its sources", "detail": ""})
+        return {"answer": "Done while away.", "answer_sufficient": True}
+
+    monkeypatch.setattr("app.api.routes.retrieval.ask", ask)
+
+    with TestClient(app) as client:
+        headers, project_id = _signed_in_project(client)
+        with client.stream(
+            "POST",
+            "/api/ask/stream",
+            json={"project_id": project_id, "query": "anything"},
+            headers=headers,
+        ) as response:
+            first = json.loads(next(response.iter_lines()))
+            assert first["type"] == "start"
+            assert started.wait(5)
+        # The connection is closed here, mid-answer.
+        answer_id = first["id"]
+        release.set()
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            result = client.get(f"/api/ask/stream/{answer_id}", headers=headers).json()
+            if result["status"] != "running":
+                break
+            time.sleep(0.05)
+
+        other = client.post(
+            "/api/auth/dev-login",
+            json={"email": "someone-else@example.com", "display_name": "Other"},
+        ).json()["token"]
+        hidden = client.get(
+            f"/api/ask/stream/{answer_id}", headers={"Authorization": f"Bearer {other}"}
+        )
+
+    assert result["status"] == "done"
+    assert result["answer"]["answer"] == "Done while away."
+    assert [step["label"] for step in result["steps"]][-1].startswith("Checking")
+    assert hidden.status_code == 404  # another person's answer is not visible
+    assert answer_id not in streams._active
+    assert answer_runs.get(answer_id, "nobody") is None
+
+
+def test_an_answer_from_a_stopped_process_is_reported_lost(graph):
+    from datetime import UTC, datetime, timedelta
+
+    from app.core import answer_runs
+    from app.core.database import connect
+
+    answer_runs.start("answer_lost", "usr_1", "wsp_1", "question")
+    old = (datetime.now(UTC) - timedelta(hours=1)).isoformat()
+    with connect() as conn:
+        conn.execute("UPDATE answer_runs SET updated_at=? WHERE id=?", (old, "answer_lost"))
+
+    found = answer_runs.get("answer_lost", "usr_1")
+    assert found["status"] == "lost"
+    assert "Ask again" in found["error"]

@@ -8,6 +8,7 @@ import logging
 import queue
 import re
 import time
+from contextlib import suppress
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from threading import Lock, Thread
@@ -76,7 +77,7 @@ from app.connectors.slack import SlackConnector
 from app.connectors.status import record_auth_outcome
 from app.connectors.stubs.registry import connector_catalog as product_connector_catalog
 from app.connectors.sync import SyncEngine
-from app.core import streams
+from app.core import answer_runs, streams
 from app.core.config import settings
 from app.core.database import connect, decode, new_id, row, rows, utcnow
 from app.execution import ExecutionError, available_executors
@@ -2545,18 +2546,30 @@ def ask_stream(request: AskRequest, authorization: str | None = Header(default=N
     ``ping`` keeps proxies from closing a quiet connection.
 
     The first event, ``start``, carries the answer's id: ``POST
-    /ask/stream/{id}/cancel`` stops it, as does closing the connection. The
-    answer then ends with ``cancelled`` and its model calls are closed.
+    /ask/stream/{id}/cancel`` stops it, and the answer then ends with
+    ``cancelled`` and its model calls are closed. Closing the connection does
+    not stop it: the answer runs to the end and ``GET /ask/stream/{id}`` reads
+    it (app.core.answer_runs). If it outlasts the stream, the stream ends with
+    ``continuing`` and the client follows it there.
     """
     principal = _authorize_project(request.project_id, authorization)
     visible = _visible_project_ids(principal)
     events: queue.Queue[tuple[str, dict]] = queue.Queue()
     answer_id = new_id("answer")
     stop = streams.open_stream(answer_id, str(principal["id"]))
+    answer_runs.start(
+        answer_id,
+        str(principal["id"]),
+        str(principal.get("active_workspace_id") or ""),
+        request.query,
+    )
 
     def narrate(kind: str, payload: dict) -> None:
         raise_if_cancelled()  # every step is a place to stop
         events.put((kind, payload))
+        if kind == "step":
+            with suppress(Exception):  # recording a step never breaks the answer
+                answer_runs.add_step(answer_id, payload)
 
     def worker() -> None:
         try:
@@ -2575,21 +2588,18 @@ def ask_stream(request: AskRequest, authorization: str | None = Header(default=N
                     on_event=narrate,
                     commit_fetcher=_commit_fetcher(principal),
                 )
+            answer_runs.finish(answer_id, "done", result=result)
             events.put(("done", {"answer": result}))
         except AnswerCancelled:
+            answer_runs.finish(answer_id, "cancelled")
             events.put(("cancelled", {}))
         except TimeoutError:
             logger.warning(
                 "Streamed answer hit retrieval timeout for project %s", request.project_id
             )
-            events.put(
-                (
-                    "error",
-                    {
-                        "message": "The search took too long. Try asking about a specific repository."
-                    },
-                )
-            )
+            message = "The search took too long. Try asking about a specific repository."
+            answer_runs.finish(answer_id, "error", error=message)
+            events.put(("error", {"message": message}))
         except Exception as exc:  # noqa: BLE001 - the stream must end with an event
             logger.exception("Streamed answer failed")
             message = "MemoryWorks could not finish this answer."
@@ -2597,43 +2607,60 @@ def ask_stream(request: AskRequest, authorization: str | None = Header(default=N
                 message = "The search took too long. Try asking about a specific repository."
             elif "connection" in str(exc).casefold():
                 message = "Could not connect to a data source. Try again in a moment."
+            answer_runs.finish(answer_id, "error", error=message)
             events.put(("error", {"message": message}))
+        finally:
+            streams.close_stream(answer_id)
 
     Thread(target=worker, daemon=True).start()
 
     def stream():
         deadline = time.monotonic() + settings.org_memory_answer_stream_timeout_seconds
-        try:
-            yield json.dumps({"type": "start", "id": answer_id}) + "\n"
-            while True:
-                try:
-                    # A byte at least this often. Vercel drops an external rewrite
-                    # after 120s with no bytes; Caddy must not gzip this stream
-                    # or these lines sit in the compressor and never leave.
-                    kind, payload = events.get(timeout=1 if stop.is_set() else 5)
-                except queue.Empty:
-                    if stop.is_set():
-                        yield json.dumps({"type": "cancelled"}) + "\n"
-                        return
-                    if time.monotonic() > deadline:
-                        message = _busy_message(principal["active_workspace_id"])
-                        yield json.dumps({"type": "error", "message": message}) + "\n"
-                        return
-                    yield json.dumps({"type": "ping"}) + "\n"
-                    continue
-                yield json.dumps({"type": kind, **payload}, default=str) + "\n"
-                if kind in {"done", "error", "cancelled"}:
+        yield json.dumps({"type": "start", "id": answer_id}) + "\n"
+        while True:
+            try:
+                # A byte at least this often. Vercel drops an external rewrite
+                # after 120s with no bytes; Caddy must not gzip this stream
+                # or these lines sit in the compressor and never leave.
+                kind, payload = events.get(timeout=1 if stop.is_set() else 5)
+            except queue.Empty:
+                if stop.is_set():
+                    yield json.dumps({"type": "cancelled"}) + "\n"
                     return
-        finally:
-            # The client went away (or the answer ended): stop any work left.
-            stop.set()
-            streams.close_stream(answer_id)
+                if time.monotonic() > deadline:
+                    # Still answering. End this request before a proxy cuts it,
+                    # and let the client follow the answer by its id.
+                    yield json.dumps({"type": "continuing", "id": answer_id}) + "\n"
+                    return
+                yield json.dumps({"type": "ping"}) + "\n"
+                continue
+            yield json.dumps({"type": kind, **payload}, default=str) + "\n"
+            if kind in {"done", "error", "cancelled"}:
+                return
 
     return StreamingResponse(
         stream(),
         media_type="application/x-ndjson",
         headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"},
     )
+
+
+@router.get("/ask/stream/{answer_id}")
+def ask_stream_result(answer_id: str, authorization: str | None = Header(default=None)):
+    """An answer this caller started: still running (with its steps so far), or
+    its result. Unknown, expired and other people's answers are all 404."""
+    principal = _authorize_workspace(authorization)
+    found = answer_runs.get(answer_id, str(principal["id"]))
+    if not found:
+        raise HTTPException(404, "That answer is no longer available. Ask again.")
+    started = datetime.fromisoformat(found["created_at"])
+    slow = (datetime.now(UTC) - started).total_seconds() > (
+        settings.org_memory_answer_stream_timeout_seconds
+    )
+    if found["status"] == "running" and slow:
+        # Say why it is slow when the reason is visible (imports in progress).
+        found["note"] = _busy_message(str(principal.get("active_workspace_id") or ""))
+    return found
 
 
 @router.post("/ask/stream/{answer_id}/cancel")

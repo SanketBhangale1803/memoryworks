@@ -3,7 +3,16 @@
 import Link from "next/link";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AgentAnswer, EvidencePanel, stepsFrom, type AgentState } from "@/components/AgentTurn";
-import { applyEvent, AskTrace, emptyTrace, LiveDraft, streamAnswer, type Trace } from "@/components/AskTrace";
+import {
+  applyEvent,
+  AskTrace,
+  emptyTrace,
+  followAnswer,
+  isFollowing,
+  LiveDraft,
+  streamAnswer,
+  type Trace,
+} from "@/components/AskTrace";
 import { BrandMark } from "@/components/BrandLogo";
 import CommandMenu, { useCommandMenu } from "@/components/CommandMenu";
 import GitHubIcon from "@/components/icons/GitHubIcon";
@@ -99,7 +108,93 @@ type Turn = {
   /* Stop was pressed. `partial` is what the answer had written by then. */
   stopped?: boolean;
   partial?: string;
+  /* The server's id for an Ask answer, saved as soon as it starts. The server
+     finishes the answer even if this page is closed, and the page reads it
+     back by this id when it returns. */
+  answerId?: string;
 };
+
+/* An Ask turn the server may still be answering. */
+function answerPending(turn: Turn) {
+  return turn.mode === "ask" && Boolean(turn.answerId) && !turn.answer && !turn.error && !turn.stopped;
+}
+
+/* Agent runs this page is already polling (Ask answers are tracked in AskTrace). */
+const followingRuns = new Set<string>();
+
+/* Patch the turn that holds this answer, wherever it now sits in its thread. */
+function patchAnswer(threadId: string, match: (turn: Turn) => boolean, patch: (turn: Turn) => Partial<Turn>) {
+  threads.update(threadId, (current) => ({
+    ...current,
+    turns: current.turns.map((raw) => {
+      const turn = raw as Turn;
+      return match(turn) ? { ...turn, ...patch(turn) } : turn;
+    }),
+  }));
+}
+
+/* Pick up an Ask answer that was still running when its page went away. */
+function resumeAnswer(threadId: string, turn: Turn) {
+  const id = turn.answerId as string;
+  const started = turn.trace?.started || Date.now();
+  const traceFrom = (steps: { label: string; detail?: string }[]): Trace => ({
+    ...(turn.trace || emptyTrace()),
+    started,
+    draft: "",
+    steps: steps.map((step, index) => ({ ...step, at: turn.trace?.steps[index]?.at || Date.now() })),
+  });
+  const mine = (candidate: Turn) => candidate.answerId === id;
+  void followAnswer<Answer>(id, (run) => {
+    if (run.steps.length) patchAnswer(threadId, mine, () => ({ trace: traceFrom(run.steps) }));
+  })
+    .then((answer) =>
+      patchAnswer(threadId, mine, (current) => ({
+        answer,
+        trace: current.trace ? { ...current.trace, ms: Date.now() - started } : undefined,
+      })),
+    )
+    .catch((error) => {
+      if (isUnauthorized(error)) return; // signing in again picks it up
+      patchAnswer(threadId, mine, () =>
+        error instanceof AnswerStopped ? { stopped: true } : { error: errorMessage(error) },
+      );
+    });
+}
+
+/* Pick up an Agent run that was still going when its page went away. */
+function resumeRun(threadId: string, runId: string) {
+  followingRuns.add(runId);
+  const mine = (turn: Turn) => (turn.agent as AgentState | undefined)?.session?.id === runId;
+  void (async () => {
+    try {
+      for (;;) {
+        const session = await orgApi.askStatus(runId);
+        const done = session.status !== "running";
+        patchAnswer(threadId, mine, () => ({
+          agent: {
+            steps: stepsFrom(session),
+            session,
+            plan: done ? (session.proposal as OrgPlan | null) || null : undefined,
+            done,
+          },
+          ...(session.status === "cancelled" ? { stopped: true } : {}),
+          ...(session.status === "error" ? { error: session.error || "The agent could not finish." } : {}),
+        }));
+        if (done) return;
+        await new Promise((resolve) => setTimeout(resolve, 2000));
+      }
+    } catch (error) {
+      if (!isUnauthorized(error)) {
+        patchAnswer(threadId, mine, (turn) => ({
+          agent: { ...((turn.agent as AgentState) || { steps: [] }), done: true },
+          error: errorMessage(error) || "That agent run is no longer available.",
+        }));
+      }
+    } finally {
+      followingRuns.delete(runId);
+    }
+  })();
+}
 
 /* Terminal states stop the poller. Anything else is still in flight. */
 const RUN_DONE = ["committed", "pushed", "no_changes", "failed"];
@@ -173,6 +268,22 @@ export default function WorkspaceChat({ user }: { user?: AuthUser }) {
   const composerRow = useRef<HTMLDivElement>(null);
   const thread = useRef<HTMLDivElement>(null);
   const composer = useRef<HTMLTextAreaElement>(null);
+
+  // Answers keep running on the server when the page that asked goes away.
+  // Coming back (or reloading) picks up every one still unfinished.
+  useEffect(() => {
+    for (const item of history.threads) {
+      for (const raw of item.turns) {
+        const turn = raw as Turn;
+        if (answerPending(turn) && !isFollowing(turn.answerId as string)) resumeAnswer(item.id, turn);
+        const runId = (turn.agent as AgentState | undefined)?.session?.id;
+        const agent = turn.agent as AgentState | undefined;
+        if (turn.mode === "agent" && agent && !agent.done && runId && !followingRuns.has(runId)) {
+          resumeRun(item.id, runId);
+        }
+      }
+    }
+  }, [history.threads]);
 
   const active = history.threads.find((item) => item.id === history.activeId);
   const turns: Turn[] = (active?.turns as Turn[]) || [];
@@ -350,6 +461,7 @@ export default function WorkspaceChat({ user }: { user?: AuthUser }) {
           setLive({ key, trace });
         },
         controller.signal,
+        (answerId) => patchTurn(threadId, index, { answerId }),
       );
       patchTurn(threadId, index, {
         answer: response,
@@ -398,6 +510,8 @@ export default function WorkspaceChat({ user }: { user?: AuthUser }) {
         question,
         spaceIds(),
         (partial) => {
+          // This page is following the run; a reload would resume it by this id.
+          if (partial.id) followingRuns.add(partial.id);
           latest = partial;
           patchTurn(threadId, index, { agent: { steps: stepsFrom(partial), session: partial, done: false } });
         },
@@ -432,6 +546,7 @@ export default function WorkspaceChat({ user }: { user?: AuthUser }) {
         error: errorMessage(error) || "The agent could not finish.",
       });
     } finally {
+      if (latest?.id) followingRuns.delete(latest.id);
       setInFlight(null);
       setBusy(false);
     }
@@ -638,7 +753,7 @@ export default function WorkspaceChat({ user }: { user?: AuthUser }) {
                     return shown ? (
                       <AskTrace
                         trace={shown}
-                        running={Boolean(streaming)}
+                        running={Boolean(streaming) || answerPending(turn)}
                         stalled={Boolean(turn.error || turn.stopped)}
                       />
                     ) : null;
@@ -669,6 +784,13 @@ export default function WorkspaceChat({ user }: { user?: AuthUser }) {
                 )}
 
                 {live?.key === `${active?.id}:${index}` && !turn.answer && <LiveDraft text={live.trace.draft} />}
+
+                {answerPending(turn) && live?.key !== `${active?.id}:${index}` && (
+                  <div className="ws-working" role="status" aria-live="polite">
+                    <span className="ws-working-dots" aria-hidden="true"><i /><i /><i /></span>
+                    <p>Still answering. This keeps going even if you leave the page.</p>
+                  </div>
+                )}
 
                 {turn.mode === "ask" &&
                   !turn.answer &&

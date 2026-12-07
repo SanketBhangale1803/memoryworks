@@ -25,8 +25,9 @@ export type Trace = {
   ms?: number;
 };
 
-type StreamEvent =
+export type StreamEvent =
   | { type: "start"; id: string }
+  | { type: "continuing"; id: string }
   | { type: "cancelled" }
   | { type: "step"; label: string; detail?: string }
   | { type: "text"; text: string }
@@ -73,6 +74,52 @@ export function applyEvent(trace: Trace, event: StreamEvent): Trace {
   }
 }
 
+/* An answer the server is still producing, read back by its id. The server
+   finishes an answer even after the page that asked has gone (closed, reloaded,
+   or a proxy cut the stream), so the page follows it here instead of failing. */
+export type AnswerRun<T> = {
+  id: string;
+  status: "running" | "done" | "error" | "cancelled" | "lost";
+  steps: { label: string; detail?: string }[];
+  answer: T | null;
+  error: string;
+  note?: string;
+};
+
+/* Answers some caller is already following, so a page that comes back does not
+   start a second poller for an answer its own request is still reading. */
+const following = new Set<string>();
+
+export function isFollowing(id: string) {
+  return following.has(id);
+}
+
+export async function followAnswer<T>(
+  id: string,
+  onRun: (run: AnswerRun<T>) => void,
+  signal?: AbortSignal,
+): Promise<T> {
+  following.add(id);
+  try {
+    for (;;) {
+      if (signal?.aborted) throw new AnswerStopped();
+      const run = await api<AnswerRun<T>>(`/api/ask/stream/${encodeURIComponent(id)}`, { signal }).catch(
+        (error) => {
+          if (signal?.aborted) throw new AnswerStopped();
+          throw error;
+        },
+      );
+      onRun(run);
+      if (run.status === "done" && run.answer) return run.answer;
+      if (run.status === "cancelled") throw new AnswerStopped();
+      if (run.status !== "running") throw new Error(run.error || "MemoryWorks could not finish this answer.");
+      await new Promise((resolve) => setTimeout(resolve, 2000));
+    }
+  } finally {
+    following.delete(id);
+  }
+}
+
 /* POST /api/ask/stream and report every event; resolves with the final answer.
    A server without the stream (an older deployment) gets the plain request.
    Aborting `signal` stops the answer on the server too and rejects with
@@ -81,8 +128,22 @@ export async function streamAnswer<T>(
   body: unknown,
   onEvent: (event: StreamEvent) => void,
   signal?: AbortSignal,
+  onStart?: (id: string) => void,
 ): Promise<T> {
   let answerId = "";
+  let seenSteps = 0;
+  /* Continue from the stored answer, reporting only the steps not yet shown. */
+  const follow = () =>
+    followAnswer<T>(
+      answerId,
+      (run) => {
+        for (const step of run.steps.slice(seenSteps)) {
+          onEvent({ type: "step", label: step.label, detail: step.detail });
+        }
+        seenSteps = Math.max(seenSteps, run.steps.length);
+      },
+      signal,
+    );
   const stop = () => {
     if (answerId) cancelStream(`/api/ask/stream/${encodeURIComponent(answerId)}/cancel`);
   };
@@ -124,6 +185,8 @@ export async function streamAnswer<T>(
       } catch {
         if (signal?.aborted) throw new AnswerStopped();
         // The browser says only "network error" when a proxy closes the stream.
+        // The answer is still running on the server: follow it there.
+        if (answerId) return await follow();
         throw new Error(
           "The connection closed while MemoryWorks was still answering. Ask again, or ask about one repository.",
         );
@@ -143,8 +206,12 @@ export async function streamAnswer<T>(
         } catch {
           continue;
         }
+        if (event.type === "continuing") return await follow();
+        if (event.type === "step") seenSteps += 1;
         if (event.type === "start") {
           answerId = event.id;
+          following.add(answerId);
+          onStart?.(answerId);
           // Stop was pressed before the server said which answer this is.
           if (signal?.aborted) stop();
           continue;
@@ -156,11 +223,13 @@ export async function streamAnswer<T>(
       }
     }
     if (signal?.aborted) throw new AnswerStopped();
+    if (answerId) return await follow();
     throw new Error(
       "The connection closed before MemoryWorks finished this answer. Ask again, or ask about one repository.",
     );
   } finally {
     signal?.removeEventListener("abort", stop);
+    if (answerId) following.delete(answerId);
   }
 }
 
