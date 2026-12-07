@@ -302,3 +302,38 @@ def test_a_failed_ledger_write_is_reported_on_the_briefing(graph, monkeypatch):
     assert served.status_code == 200
     assert served.json()["briefing_id"] is None
     assert served.json()["instrumentation_status"] == "not_recorded"
+
+
+def test_a_workspace_wide_briefing_can_be_closed():
+    owner = create_dev_session("wide-owner@example.com", "Wide Owner")
+    workspace = create_workspace("Wide Workspace", owner["token"])
+    key = create_api_key("Wide client", workspace["id"], owner["user"]["id"])
+    headers = {"Authorization": f"Bearer {key['api_key']}"}
+    client = TestClient(app)
+
+    served = client.post(
+        "/api/briefings",
+        headers=headers,
+        json={"task": "upgrade the backend dependencies", "surface": "contract_test"},
+    )
+    assert served.status_code == 200
+    briefing_id = served.json()["briefing_id"]
+
+    closed = client.post(
+        "/api/briefings/outcome",
+        headers=headers,
+        json={"briefing_id": briefing_id, "action": "merge_prs", "outcome": "succeeded"},
+    )
+
+    assert closed.status_code == 200, closed.text
+    assert closed.json()["recorded"] is True
+
+    other = create_dev_session("wide-other@example.com", "Wide Other")
+    other_workspace = create_workspace("Other Workspace", other["token"])
+    other_key = create_api_key("Other client", other_workspace["id"], other["user"]["id"])
+    foreign = client.post(
+        "/api/briefings/outcome",
+        headers={"Authorization": f"Bearer {other_key['api_key']}"},
+        json={"briefing_id": briefing_id, "action": "merge_prs", "outcome": "failed"},
+    )
+    assert foreign.status_code == 404

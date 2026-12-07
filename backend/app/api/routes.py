@@ -2784,7 +2784,12 @@ def _authorize_context_event(
     )
     if not item:
         raise HTTPException(404, missing)
-    _authorize_project_for_principal(principal, item["project_id"], write=True)
+    if item["project_id"]:
+        _authorize_project_for_principal(principal, item["project_id"], write=True)
+    else:
+        # A workspace-wide briefing has no project; the workspace match above
+        # scopes it, and the evidence checks below still apply.
+        _require_memory_write(principal)
     team_ids = _principal_team_ids(principal)
     source_ids = set(json.loads(item["source_ids_json"] or "[]"))
     if source_ids - scopes.visible_source_ids(item["project_id"], source_ids, team_ids):
