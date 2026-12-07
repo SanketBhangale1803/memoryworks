@@ -45,6 +45,7 @@ from app.core.config import settings
 from .signals import (
     _SignalProducerUnavailable,
     _SignalThrottle,
+    github_repository_slug,
     poll_signals,
 )
 
@@ -440,6 +441,11 @@ class GitHubConnector(Connector):
         # host (or a non-HTTPS scheme) must be cloned anonymously, so a caller
         # cannot aim the credential at a host that will echo it back.
         token_host = parsed.hostname if parsed.scheme == "https" else None
+        if token_host == "github.com" and github_repository_slug(source):
+            slug = parsed.path.strip("/").removesuffix(".git")
+            full_name = self._canonical_repository_name(slug, token)
+            if full_name:
+                source = f"https://github.com/{full_name}.git"
         env = None
         askpass = None
         if token and token_host == "github.com":
@@ -486,7 +492,28 @@ class GitHubConnector(Connector):
             if askpass:
                 askpass.unlink(missing_ok=True)
         if result.returncode:
-            raise ValueError(f"Repository clone failed: {result.stderr.strip()[-400:]}")
+            stderr = result.stderr
+            if token:
+                stderr = stderr.replace(token, "[redacted]")
+            raise ValueError(f"Repository clone failed: {stderr.strip()[-400:]}")
+
+    @staticmethod
+    def _canonical_repository_name(slug: str, token: str | None) -> str | None:
+        try:
+            # GitHub's REST API redirects renamed repositories to their ID endpoint.
+            response = _send("GET", f"/repos/{slug}", token, follow_redirects=True)
+            response.raise_for_status()
+            payload = response.json()
+        except (httpx.HTTPError, httpx.InvalidURL, ValueError):
+            return None
+        full_name = payload.get("full_name") if isinstance(payload, dict) else None
+        if (
+            isinstance(full_name, str)
+            and full_name.count("/") == 1
+            and github_repository_slug(full_name) == full_name.casefold()
+        ):
+            return full_name
+        return None
 
     @staticmethod
     def slug(source: str) -> str | None:
@@ -726,12 +753,18 @@ def _throttle_delay(response) -> int:
     return max(1, math.ceil(max(candidates)))
 
 
-def _send(method: str, path: str, token: str) -> httpx.Response:
+def _send(
+    method: str, path: str, token: str | None, *, follow_redirects: bool = False
+) -> httpx.Response:
+    headers = {"Accept": "application/vnd.github+json"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
     return httpx.request(
         method,
         f"https://api.github.com{path}",
-        headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"},
+        headers=headers,
         timeout=30,
+        follow_redirects=follow_redirects,
     )
 
 
