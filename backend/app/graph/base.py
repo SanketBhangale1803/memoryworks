@@ -114,9 +114,31 @@ class GraphStore(ABC):
         self.link("FILE_HAS_CHUNK", "File", file_id, "KnowledgeChunk", chunk_id)
         self.link("CHUNK_DERIVED_FROM_FILE", "KnowledgeChunk", chunk_id, "File", file_id)
 
+    def stale_chunks(
+        self, project_id: str, embedding_model: str, embedding_version: int, limit: int = 100_000
+    ) -> list[dict[str, Any]]:
+        """Chunks that predate the content-hash/context-window index or the
+        current embedding model, so the startup backfill must upgrade them."""
+        return [
+            chunk
+            for chunk in self.list_nodes(project_id, "KnowledgeChunk", limit)
+            if not (
+                chunk.get("content_hash")
+                and chunk.get("context_window")
+                and chunk.get("embedding_model") == embedding_model
+                and int(chunk.get("embedding_version") or 0) == embedding_version
+            )
+        ]
+
     @abstractmethod
     def retrieve_context(
-        self, project_id: str, query: str, service_name: str | None = None, limit: int = 12
+        self,
+        project_id: str,
+        query: str,
+        service_name: str | None = None,
+        limit: int = 12,
+        *,
+        rerank: bool = True,
     ) -> list[GraphEvidence]: ...
 
     @abstractmethod

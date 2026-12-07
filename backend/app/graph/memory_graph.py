@@ -217,14 +217,20 @@ class InMemoryGraphStore(GraphStore):
             self.edges.append(edge)
 
     def retrieve_context(
-        self, project_id: str, query: str, service_name: str | None = None, limit: int = 12
+        self,
+        project_id: str,
+        query: str,
+        service_name: str | None = None,
+        limit: int = 12,
+        *,
+        rerank: bool = True,
     ) -> list[GraphEvidence]:
         records = [
             value
             for value in self.vertices["KnowledgeChunk"].values()
             if value.get("project_id") == project_id
         ]
-        return rank_records(records, query, service_name, limit)
+        return rank_records(records, query, service_name, limit, rerank=rerank)
 
     def traverse_context(
         self,

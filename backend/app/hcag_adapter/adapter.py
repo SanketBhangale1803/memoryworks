@@ -79,6 +79,8 @@ class HCAGAdapter:
             )
         return payloads
 
+    BACKFILL_BATCH = 256
+
     def backfill_existing_chunks(self) -> dict[str, int]:
         """Upgrade legacy chunks into the traversable HCAG memory graph.
 
@@ -93,14 +95,11 @@ class HCAGAdapter:
         self.backfill_status = {"status": "running", "chunks_pending": 0}
         for project in rows("SELECT id FROM projects"):
             project_id = project["id"]
-            for chunk in self.graph.list_nodes(project_id, "KnowledgeChunk", 100_000):
-                if (
-                    chunk.get("content_hash")
-                    and chunk.get("context_window")
-                    and chunk.get("embedding_model") == self.embedding_provider.model_name
-                    and int(chunk.get("embedding_version") or 0) == self.embedding_provider.version
-                ):
-                    continue
+            for chunk in self.graph.stale_chunks(
+                project_id,
+                self.embedding_provider.model_name,
+                self.embedding_provider.version,
+            ):
                 metadata_raw = chunk.get("metadata_json") or "{}"
                 try:
                     metadata = (
@@ -130,33 +129,37 @@ class HCAGAdapter:
                     }
                 )
         self.backfill_status["chunks_pending"] = len(pending)
-        features_batch = self.index_chunks([item["embedding_text"] for item in pending])
-        for item, features in zip(pending, features_batch, strict=True):
-            chunk = item["chunk"]
-            project_id = item["project_id"]
-            route = item["route"]
-            self.graph.upsert_chunk(
-                {
-                    "id": chunk["id"],
-                    "project_id": project_id,
-                    "context_window": route.get("context_window")
-                    or f"{route['domain']}.{route['subdomain']}",
-                    "domain": route["domain"],
-                    "subdomain": route["subdomain"],
-                    "content_hash": features["content_hash"],
-                    "search_terms": features["search_terms"],
-                    "embedding": features.get("embedding", []),
-                    "embedding_model": features.get("embedding_model", ""),
-                    "embedding_version": features.get("embedding_version", 0),
-                }
-            )
-            if item["needs_window_link"]:
-                self.window_store.record_chunk(
-                    project_id, route["domain"], route["subdomain"], chunk["id"]
+        # Embed and write in batches so a model change never holds every
+        # vector of the library at once.
+        for start in range(0, len(pending), self.BACKFILL_BATCH):
+            batch = pending[start : start + self.BACKFILL_BATCH]
+            features_batch = self.index_chunks([item["embedding_text"] for item in batch])
+            for item, features in zip(batch, features_batch, strict=True):
+                chunk = item["chunk"]
+                project_id = item["project_id"]
+                route = item["route"]
+                self.graph.upsert_chunk(
+                    {
+                        "id": chunk["id"],
+                        "project_id": project_id,
+                        "context_window": route.get("context_window")
+                        or f"{route['domain']}.{route['subdomain']}",
+                        "domain": route["domain"],
+                        "subdomain": route["subdomain"],
+                        "content_hash": features["content_hash"],
+                        "search_terms": features["search_terms"],
+                        "embedding": features.get("embedding", []),
+                        "embedding_model": features.get("embedding_model", ""),
+                        "embedding_version": features.get("embedding_version", 0),
+                    }
                 )
-                linked += 1
-            upgraded += 1
-            self.backfill_status["chunks_upgraded"] = upgraded
+                if item["needs_window_link"]:
+                    self.window_store.record_chunk(
+                        project_id, route["domain"], route["subdomain"], chunk["id"]
+                    )
+                    linked += 1
+                upgraded += 1
+                self.backfill_status["chunks_upgraded"] = upgraded
         result = {"chunks_upgraded": upgraded, "window_links_created": linked}
         self.backfill_status = {"status": "complete", **result}
         return result
@@ -305,6 +308,9 @@ class HCAGAdapter:
                 retrieval_query,
                 service_name or route.service_name,
                 limit=18,
+                # The cross-encoder judges the question as asked; reranking each
+                # rewrite too cost ~7s apiece and timed out workspace answers.
+                rerank=query_index == 0,
             )
             for rank, item in enumerate(retrieved):
                 weighted_score = float(item.score or 0) * weight + max(0.0, 4.0 - rank * 0.15)

@@ -393,9 +393,15 @@ class ArcadeDBGraphStore(GraphStore):
         return project_indexes.get(project_id, lambda: self._load_chunks(project_id), _tokens)
 
     def retrieve_context(
-        self, project_id: str, query: str, service_name: str | None = None, limit: int = 12
+        self,
+        project_id: str,
+        query: str,
+        service_name: str | None = None,
+        limit: int = 12,
+        *,
+        rerank: bool = True,
     ) -> list[GraphEvidence]:
-        return rank_prepared(self._prepared(project_id), query, service_name, limit)
+        return rank_prepared(self._prepared(project_id), query, service_name, limit, rerank=rerank)
 
     def warm_indexes(self) -> int:
         """Prepare every project's index ahead of the first question; largest last
@@ -607,6 +613,28 @@ class ArcadeDBGraphStore(GraphStore):
             "services": services,
             "files": files,
         }
+
+    def stale_chunks(
+        self, project_id: str, embedding_model: str, embedding_version: int, limit: int = 100_000
+    ) -> list[dict[str, Any]]:
+        """Filtered in the database, without embeddings: listing every chunk to
+        check four fields loaded a 48k-chunk repository whole and had the worker
+        killed for memory on each start (2026-12-02)."""
+        records = self.client.query(
+            "SELECT id,source_title,text,metadata_json,content_hash,context_window,"
+            "embedding_model,embedding_version FROM KnowledgeChunk "
+            "WHERE project_id=:project_id AND (content_hash IS NULL OR content_hash='' "
+            "OR context_window IS NULL OR context_window='' OR embedding_model IS NULL "
+            "OR embedding_model<>:model OR embedding_version IS NULL "
+            "OR embedding_version<>:version) LIMIT :limit",
+            {
+                "project_id": project_id,
+                "model": embedding_model,
+                "version": embedding_version,
+                "limit": limit,
+            },
+        )
+        return [dict(record) for record in records]
 
     def list_nodes(
         self,

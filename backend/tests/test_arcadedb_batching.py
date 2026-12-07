@@ -197,3 +197,34 @@ def test_initialize_ignores_existing_schema_errors():
 
     with pytest.raises(RuntimeError, match="disk full"):
         ArcadeDBGraphStore(FailingClient()).initialize()
+
+
+def test_stale_chunks_are_filtered_in_the_database_without_embeddings():
+    """Listing every chunk (embeddings included) to check four fields had the
+    worker killed for memory on each start with a 48k-chunk repository."""
+    client = FakeClient({"FROM KnowledgeChunk": [{"id": "c1", "text": "old"}]})
+    stale = ArcadeDBGraphStore(client).stale_chunks("prj", "bge-small", 1)
+
+    assert stale == [{"id": "c1", "text": "old"}]
+    ((sql, params, _),) = client.queries
+    assert "embedding," not in sql and "SELECT FROM" not in sql
+    assert "embedding_model<>:model" in sql and "embedding_version<>:version" in sql
+    assert params["model"] == "bge-small" and params["version"] == 1
+
+
+def test_the_startup_backfill_upgrades_only_stale_chunks(graph):
+    from app.audit import AuditService
+    from app.hcag_adapter import HCAGAdapter
+    from app.ingestion import IngestionService
+
+    hcag = HCAGAdapter(graph)
+    ingestion = IngestionService(graph, hcag, AuditService())
+    project_id = ingestion.create_project("Backfill")
+    ingestion.ingest_item(project_id, "doc", "Notes", "Deploys freeze on Fridays.")
+    current = graph.list_nodes(project_id, "KnowledgeChunk", 100)
+    assert current and hcag.backfill_existing_chunks()["chunks_upgraded"] == 0
+
+    legacy = dict(current[0], content_hash="", embedding_model="old-model")
+    graph.upsert_chunk(legacy)
+    assert hcag.backfill_existing_chunks()["chunks_upgraded"] == 1
+    assert hcag.backfill_existing_chunks()["chunks_upgraded"] == 0

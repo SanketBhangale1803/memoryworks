@@ -462,18 +462,35 @@ def query_intent(query: str) -> str:
 
 
 def rank_records(
-    records: list[dict[str, Any]], query: str, service_name: str | None, limit: int
+    records: list[dict[str, Any]],
+    query: str,
+    service_name: str | None,
+    limit: int,
+    *,
+    rerank: bool = True,
 ) -> list[GraphEvidence]:
     """Rank raw chunk records (prepared on the spot; see rank_prepared)."""
     from .project_index import PreparedChunks
 
-    return rank_prepared(PreparedChunks.build(records, _tokens), query, service_name, limit)
+    return rank_prepared(
+        PreparedChunks.build(records, _tokens), query, service_name, limit, rerank=rerank
+    )
 
 
 def rank_prepared(
-    prepared: PreparedChunks, query: str, service_name: str | None, limit: int
+    prepared: PreparedChunks,
+    query: str,
+    service_name: str | None,
+    limit: int,
+    *,
+    rerank: bool = True,
 ) -> list[GraphEvidence]:
-    """Rank a project's prepared chunks (app.graph.project_index) for one query."""
+    """Rank a project's prepared chunks (app.graph.project_index) for one query.
+
+    ``rerank=False`` skips the cross-encoder: ~7s for 48 candidates on the
+    production CPU, so a caller ranking several rewrites of one question
+    reranks only the question as asked.
+    """
     intent = query_intent(query)
     rows: list[int] = list(range(len(prepared)))
     if intent == "slack_messages":
@@ -662,7 +679,7 @@ def rank_prepared(
             )
         )
     ranked.sort(key=lambda item: item.score, reverse=True)
-    reranker = get_reranker()
+    reranker = get_reranker() if rerank else None
     rerank_candidates = ranked[: max(1, settings.runbook_semantic_candidate_limit)]
     if reranker and rerank_candidates:
         rerank_scores = reranker.score(
