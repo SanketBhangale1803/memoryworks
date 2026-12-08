@@ -296,3 +296,30 @@ def test_inflected_failure_words_still_read_as_incidents():
     ):
         kinds = {kind for kind, *_ in extract_atomic_memories("thread", sentence, "slack", {})}
         assert kinds == {"incident"}, sentence
+
+
+def test_hard_wrapped_sentences_are_extracted_whole():
+    from app.memory.extraction import _prose_candidates
+
+    doc = (
+        "The register is a table in the shared database. A row older than STALE_AFTER\n"
+        "is ignored: an answer whose\n"
+        "process died must not hold imports back.\n"
+        "\n"
+        "- first item that wraps\n"
+        "  onto a second line and must stay one item.\n"
+        "- second item is separate.\n"
+        "\n"
+        "```\n"
+        "deploy must run\n"
+        "from the server\n"
+        "```\n"
+    )
+    texts = [text for _, _, text, _ in _prose_candidates(doc)]
+
+    assert not any(text.startswith("process died") for text in texts)
+    assert any("an answer whose process died must not hold imports back." in t for t in texts)
+    assert any(
+        t == "first item that wraps onto a second line and must stay one item." for t in texts
+    )
+    assert not any("deploy must run from the server" in t for t in texts)

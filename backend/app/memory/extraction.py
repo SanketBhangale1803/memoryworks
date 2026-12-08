@@ -371,9 +371,45 @@ def _python_docstrings(path: str, content: str) -> list[MemoryCandidate]:
     return output
 
 
+# A line that opens its own block: a blank line, list item, quote, heading,
+# table row, or code fence. Anything else continues the line above it.
+_BLOCK_START_RE = re.compile(r"^\s*(?:$|[-*+>#|]|\d+[.)]\s|```|~~~)")
+
+
+def _unwrap(content: str) -> str:
+    """Rejoin sentences that hard wrapping split across lines.
+
+    Docstrings, commit messages and Markdown wrap prose at ~80 columns. Split
+    at every newline, "an answer whose / process died must not hold imports
+    back." became the policy "process died must not hold imports back." —
+    a fragment that briefings then cited as a rule needing approval.
+    """
+    lines: list[str] = []
+    fenced = False
+    for line in content.splitlines():
+        stripped = line.strip()
+        fence = stripped.startswith(("```", "~~~"))
+        joinable = (
+            lines
+            and not fenced
+            and not fence
+            and not _BLOCK_START_RE.match(line)
+            and lines[-1].strip()
+            and not re.match(r"^\s*(?:#|\||```|~~~)", lines[-1])
+            and not lines[-1].rstrip().endswith(":")
+        )
+        if joinable:
+            lines[-1] = f"{lines[-1].rstrip()} {stripped}"
+        else:
+            lines.append(line)
+        if fence:
+            fenced = not fenced
+    return "\n".join(lines)
+
+
 def _prose_candidates(content: str) -> list[MemoryCandidate]:
     output: list[MemoryCandidate] = []
-    for raw in re.split(r"(?<=[.!?])\s+|\n+", content):
+    for raw in re.split(r"(?<=[.!?])\s+|\n+", _unwrap(content)):
         text = re.sub(r"^[-*#>\s]+", "", raw).strip().strip("`")
         label = PROSE_LABEL_RE.match(text)
         statement = text[label.end() :] if label else text

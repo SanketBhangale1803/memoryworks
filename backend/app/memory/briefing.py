@@ -428,10 +428,26 @@ def _precedents(
     ]
 
 
+# "drop" names a destructive act only when what is dropped is stored data:
+# "drop the orders table" is, "drop irrelevant items from the list" is not.
+_DROP_OBJECT_RE = re.compile(
+    r"\bdrop(?:s|ped|ping)?\s+(?:\w+\s+){0,3}?"
+    r"(?:tables?|columns?|databases?|db|indexe?s|index|collections?|schemas?|data|"
+    r"records?|rows?|buckets?|topics?|queues?|keyspaces?|partitions?|volumes?)\b"
+)
+
+
 def _consequential_intent(task: str) -> str:
     lowered = task.casefold()
     for verb, described in CONSEQUENTIAL_VERBS.items():
-        if re.search(rf"\b{re.escape(verb)}", lowered):
+        if verb == "drop":
+            if _DROP_OBJECT_RE.search(lowered):
+                return described
+            continue
+        # Whole words with their inflections: "pushdown", "lowercase" and
+        # "forceful" are not pushing, lowering or forcing anything.
+        stem = re.escape(verb[:-1] if verb.endswith("e") else verb)
+        if re.search(rf"\b(?:{re.escape(verb)}(?:s|es|d|ed|ing)?|{stem}ing)\b", lowered):
             return described
     return ""
 

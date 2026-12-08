@@ -311,3 +311,16 @@ def test_a_recorded_review_rule_requires_approval_whatever_kind_it_is():
     ]
     result = build("adjust the scoring threshold", service="fraud-engine", memory=quiet)
     assert result["requires_approval"] == []
+
+
+def test_risky_verbs_match_whole_words_only():
+    from app.memory.briefing import _consequential_intent
+
+    assert _consequential_intent("drop the orders table") == "dropping data"
+    assert _consequential_intent("dropped the stale index") == "dropping data"
+    assert _consequential_intent("drop irrelevant blast-radius items from the list") == ""
+    assert _consequential_intent("add retrieval pushdown to ArcadeDB") == ""
+    assert _consequential_intent("normalize lowercase slugs") == ""
+    assert _consequential_intent("scaling the worker pool") == "changing capacity"
+    assert _consequential_intent("deleting old rows") == "deleting data"
+    assert _consequential_intent("restarts the API") == "restarting"
