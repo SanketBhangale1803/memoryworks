@@ -324,3 +324,14 @@ def test_risky_verbs_match_whole_words_only():
     assert _consequential_intent("scaling the worker pool") == "changing capacity"
     assert _consequential_intent("deleting old rows") == "deleting data"
     assert _consequential_intent("restarts the API") == "restarting"
+
+
+def test_service_is_inferred_only_from_identifier_shaped_names():
+    from app.memory.briefing import _infer_service
+
+    assert _infer_service("make GitHub repo imports resolve renamed repositories") == ""
+    assert _infer_service("the app is slow after the release") == ""
+    assert _infer_service("raise the timeout in service payments-api") == "payments-api"
+    assert _infer_service("restart the repo acme/ledger.") == "acme/ledger"
+    assert _infer_service("restart the pool on service payments") == "payments"
+    assert _infer_service("the service is down") == ""

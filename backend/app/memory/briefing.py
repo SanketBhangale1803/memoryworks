@@ -583,8 +583,27 @@ def _open_questions(
 
 
 def _infer_service(task: str) -> str:
-    match = _SERVICE_HINT_RE.search(task)
-    return match.group(1) if match else ""
+    # Only an identifier-shaped name counts ("repo payments-api", "service
+    # ledger_v2"). A plain word after "repo" or "app" is usually just the next
+    # word of the sentence: "GitHub repo imports" made "imports" the service,
+    # and the briefing then filed unrelated memories under it.
+    for match in _SERVICE_HINT_RE.finditer(task):
+        name = match.group(1).rstrip("./")
+        if re.search(r"[-_./0-9]", name):
+            return name
+        # "service payments" names one on purpose; "repo imports" and "app is"
+        # are the sentence running on.
+        keyword = match.group(0).split()[0].casefold()
+        if keyword in {"service", "component"} and name.casefold() not in _NOT_A_NAME:
+            return name
+    return ""
+
+
+_NOT_A_NAME = frozenset(
+    "is are was were be been has have had will would can could should must may "
+    "and or but to of in on for with from by at as the a an that this it its "
+    "which who when where so then than not no".split()
+)
 
 
 def _tokens(value: str) -> set[str]:
