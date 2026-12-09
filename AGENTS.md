@@ -13,9 +13,9 @@ server is named `memoryworks`. In this repo's opencode config it is named
 The memoryworks repo's project id is `prj_f11ab0522b5345daafb6`.
 
 1. **Find your task.** Call `orgmemory_list_work(project_id=prj_f11ab0522b5345daafb6, limit=10)`.
-   Your task's objective starts with your tag: `[GPT]`, `[SubQ]` or `[Claude]`.
-   Its brief is step 2's artifact `content`.
-   Do not call `orgmemory_get_work`: its packet is over 100 KB.
+   It returns `{"items": [...], "count": n}`. Your task is the item whose
+   `objective` starts with your tag: `[GPT]`, `[SubQ]` or `[Claude]`. Its `brief`
+   field is your brief. Do not call `orgmemory_get_work`: its packet is over 100 KB.
 2. **Get a briefing before you change code.** Call
    `get_orgmemory_briefing(task=<your objective>, project_id=prj_f11ab0522b5345daafb6)`
    and keep its `briefing_id`. The briefing is advice, not permission.

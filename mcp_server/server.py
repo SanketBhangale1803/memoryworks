@@ -323,11 +323,13 @@ def orgmemory_ask(project_id: str, query: str) -> dict:
 
 
 @mcp.tool(annotations=READ_ONLY, meta={"orgmemory/toolKind": "read"})
-def orgmemory_search_memories(project_id: str, memory_type: str = "", latest: bool = True) -> list:
+def orgmemory_search_memories(project_id: str, memory_type: str = "", latest: bool = True) -> dict:
     """Search source-backed atomic memories for a project."""
-    return call(
-        "GET",
-        f"/api/memory/units?project_id={project_id}&type={memory_type}&latest={str(latest).lower()}",
+    return _listed(
+        call(
+            "GET",
+            f"/api/memory/units?project_id={project_id}&type={memory_type}&latest={str(latest).lower()}",
+        )
     )
 
 
@@ -356,28 +358,28 @@ def orgmemory_get_memory_graph(project_id: str) -> dict:
 
 
 @mcp.tool(annotations=READ_ONLY, meta={"orgmemory/toolKind": "read"})
-def orgmemory_list_memory_conflicts(project_id: str) -> list:
+def orgmemory_list_memory_conflicts(project_id: str) -> dict:
     """List source-backed memory conflicts."""
-    return call("GET", f"/api/memory/conflicts?project_id={project_id}")
+    return _listed(call("GET", f"/api/memory/conflicts?project_id={project_id}"))
 
 
 @mcp.tool(annotations=READ_ONLY, meta={"orgmemory/toolKind": "read"})
-def orgmemory_list_memory_updates(project_id: str) -> list:
+def orgmemory_list_memory_updates(project_id: str) -> dict:
     """List newer memories that update older memories."""
-    return call("GET", f"/api/memory/updates?project_id={project_id}")
+    return _listed(call("GET", f"/api/memory/updates?project_id={project_id}"))
 
 
 @mcp.tool(annotations=READ_ONLY, meta={"orgmemory/toolKind": "read"})
-def orgmemory_list_source_revisions(project_id: str, source_id: str = "") -> list:
+def orgmemory_list_source_revisions(project_id: str, source_id: str = "") -> dict:
     """List immutable source versions so an agent can see exactly what changed."""
     suffix = f"&source_id={source_id}" if source_id else ""
-    return call("GET", f"/api/memory/source-revisions?project_id={project_id}{suffix}")
+    return _listed(call("GET", f"/api/memory/source-revisions?project_id={project_id}{suffix}"))
 
 
 @mcp.tool(annotations=READ_ONLY, meta={"orgmemory/toolKind": "read"})
-def orgmemory_list_change_sets(project_id: str, limit: int = 100) -> list:
+def orgmemory_list_change_sets(project_id: str, limit: int = 100) -> dict:
     """List Git-like memory commits: additions, updates, invalidations, and conflicts."""
-    return call("GET", f"/api/memory/change-sets?project_id={project_id}&limit={limit}")
+    return _listed(call("GET", f"/api/memory/change-sets?project_id={project_id}&limit={limit}"))
 
 
 @mcp.tool(annotations=APPEND_ONLY, meta={"orgmemory/toolKind": "write"})
@@ -392,9 +394,9 @@ def orgmemory_compile_skill(project_id: str, name: str, team_id: str = "") -> di
 
 
 @mcp.tool(annotations=READ_ONLY, meta={"orgmemory/toolKind": "read"})
-def orgmemory_list_skills(project_id: str, status: str = "current") -> list:
+def orgmemory_list_skills(project_id: str, status: str = "current") -> dict:
     """List executable company skills and whether source changes made them stale."""
-    return call("GET", f"/api/memory/skills?project_id={project_id}&status={status}")
+    return _listed(call("GET", f"/api/memory/skills?project_id={project_id}&status={status}"))
 
 
 @mcp.tool(annotations=APPEND_ONLY, meta={"orgmemory/toolKind": "write"})
@@ -409,10 +411,10 @@ def orgmemory_create_work(project_id: str, objective: str) -> dict:
 
 
 @mcp.tool(annotations=READ_ONLY, meta={"orgmemory/toolKind": "read"})
-def orgmemory_list_work(project_id: str = "", limit: int = 100) -> list:
+def orgmemory_list_work(project_id: str = "", limit: int = 100) -> dict:
     """List Memory Work outcomes, including blocked, approval-ready, and completed work."""
     suffix = f"?limit={limit}" + (f"&project_id={project_id}" if project_id else "")
-    return call("GET", f"/api/work{suffix}")
+    return _listed([_work_summary(item) for item in call("GET", f"/api/work{suffix}")])
 
 
 @mcp.tool(annotations=READ_ONLY, meta={"orgmemory/toolKind": "read"})
@@ -466,10 +468,39 @@ def orgmemory_get_ingestion_job(job_id: str) -> dict:
 
 
 @mcp.tool(annotations=READ_ONLY, meta={"orgmemory/toolKind": "read"})
-def orgmemory_list_connector_action_requests(status: str = "") -> list:
+def orgmemory_list_connector_action_requests(status: str = "") -> dict:
     """List connector action requests and their approval/execution status."""
     suffix = f"?status={status}" if status else ""
-    return call("GET", f"/api/connector-tool-calls{suffix}", required_scope="read")
+    return _listed(call("GET", f"/api/connector-tool-calls{suffix}", required_scope="read"))
+
+
+def _listed(items: Any) -> dict:
+    """Wrap a list result in one object.
+
+    FastMCP sends each element of a returned list as its own content block, and
+    several MCP clients read only the first: a list of three work items showed
+    up as one. One object arrives whole everywhere.
+    """
+    values = list(items or [])
+    return {"items": values, "count": len(values)}
+
+
+def _work_summary(item: dict) -> dict:
+    """The fields an agent needs to pick its task, plus the brief, not every step's output."""
+    brief = ""
+    for step in item.get("steps") or []:
+        artifact = (step.get("output") or {}).get("artifact") or {}
+        for revision in artifact.get("revisions") or []:
+            brief = str(revision.get("content") or "")
+    return {
+        "id": item.get("id"),
+        "objective": item.get("objective"),
+        "status": item.get("status"),
+        "project_id": item.get("project_id"),
+        "created_at": item.get("created_at"),
+        "updated_at": item.get("updated_at"),
+        "brief": brief[:6000],
+    }
 
 
 def call(
@@ -543,10 +574,10 @@ def runbook_extract_runbooks(project_id: str, query: str) -> dict:
 
 
 @mcp.tool(annotations=READ_ONLY, meta={"orgmemory/toolKind": "read"})
-def runbook_list_runbooks(project_id: str = "") -> list:
+def runbook_list_runbooks(project_id: str = "") -> dict:
     """List generated runbooks, optionally scoped to a project."""
     suffix = f"?project_id={project_id}" if project_id else ""
-    return call("GET", f"/api/runbooks{suffix}")
+    return _listed(call("GET", f"/api/runbooks{suffix}"))
 
 
 @mcp.tool(annotations=READ_ONLY, meta={"orgmemory/toolKind": "read"})
@@ -574,17 +605,17 @@ def runbook_propose_action(
 
 
 @mcp.tool(annotations=READ_ONLY, meta={"orgmemory/toolKind": "read"})
-def runbook_list_pending_approvals(project_id: str = "") -> list:
+def runbook_list_pending_approvals(project_id: str = "") -> dict:
     """List approval requests waiting for human action."""
     suffix = f"?project_id={project_id}" if project_id else ""
-    return call("GET", f"/api/actions/pending{suffix}")
+    return _listed(call("GET", f"/api/actions/pending{suffix}"))
 
 
 @mcp.tool(annotations=READ_ONLY, meta={"orgmemory/toolKind": "read"})
-def runbook_get_audit_log(project_id: str = "", limit: int = 200) -> list:
+def runbook_get_audit_log(project_id: str = "", limit: int = 200) -> dict:
     """Read Runbook's audit history."""
     query = f"?limit={limit}" + (f"&project_id={project_id}" if project_id else "")
-    return call("GET", f"/api/audit{query}")
+    return _listed(call("GET", f"/api/audit{query}"))
 
 
 @mcp.tool(annotations=READ_ONLY, meta={"orgmemory/toolKind": "read"})
