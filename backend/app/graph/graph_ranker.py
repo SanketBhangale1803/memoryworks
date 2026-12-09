@@ -468,12 +468,24 @@ def rank_records(
     limit: int,
     *,
     rerank: bool = True,
+    corpus: tuple[int, dict[str, int]] | None = None,
 ) -> list[GraphEvidence]:
-    """Rank raw chunk records (prepared on the spot; see rank_prepared)."""
+    """Rank raw chunk records (prepared on the spot; see rank_prepared).
+
+    ``corpus`` is (chunk count, {term: chunks containing it}) for the whole
+    project. Pass it when ``records`` is a subset (HCAG activation): term rarity
+    measured inside the subset is wrong, because the subset was chosen for
+    containing the query's terms.
+    """
     from .project_index import PreparedChunks
 
     return rank_prepared(
-        PreparedChunks.build(records, _tokens), query, service_name, limit, rerank=rerank
+        PreparedChunks.build(records, _tokens),
+        query,
+        service_name,
+        limit,
+        rerank=rerank,
+        corpus=corpus,
     )
 
 
@@ -484,6 +496,7 @@ def rank_prepared(
     limit: int,
     *,
     rerank: bool = True,
+    corpus: tuple[int, dict[str, int]] | None = None,
 ) -> list[GraphEvidence]:
     """Rank a project's prepared chunks (app.graph.project_index) for one query.
 
@@ -522,6 +535,14 @@ def rank_prepared(
         else Counter(term for i in rows for term in prepared.terms[i])
     )
     total_documents = max(1, len(rows))
+    if corpus is not None and len(rows) == len(prepared):
+        total_documents = max(total_documents, int(corpus[0]))
+        document_frequency = Counter(
+            {
+                term: max(document_frequency[term], int(corpus[1].get(term, 0)))
+                for term in query_terms
+            }
+        )
     # Every chunk's similarity in one product; _cosine was a dot product of
     # normalised vectors that is 0 when the widths differ.
     similarity = np.zeros(len(prepared), dtype=np.float32)

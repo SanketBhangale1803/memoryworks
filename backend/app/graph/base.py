@@ -1,10 +1,14 @@
 from __future__ import annotations
 
+import math
 from abc import ABC, abstractmethod
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any
+
+# How much an active HCAG window raises a source's activation score.
+WINDOW_BOOST = 0.15
 
 
 @dataclass
@@ -143,29 +147,66 @@ class GraphStore(ABC):
         *,
         windows: list[str] | None = None,
         limit: int = 30,
+        vector_weight: float = 1.0,
     ) -> list[tuple[str, float]]:
-        """Top KnowledgeItems for a question: centroid similarity plus term overlap,
-        restricted to the active context windows when any are given."""
+        """Top KnowledgeItems for a question.
+
+        Score contract (ArcadeDB must keep it): ``vector_weight`` x centroid
+        cosine (below 1 when the embeddings are not semantic), plus the
+        IDF-weighted share of query terms the source contains (a rare term like
+        "payments-service" outweighs "before"), plus ``WINDOW_BOOST`` when the
+        source sits in an active window. Windows raise a score; they never
+        exclude a source, because routing is keyword-based and a policy in
+        another window still constrains the change.
+        """
         wanted = set(windows or [])
         groups: dict[str, list[dict[str, Any]]] = {}
         for chunk in self.list_nodes(project_id, "KnowledgeChunk", 1_000_000):
             item_id = str(chunk.get("item_id") or "")
-            if not item_id or (wanted and chunk.get("context_window") not in wanted):
-                continue
-            groups.setdefault(item_id, []).append(chunk)
-        query_terms = {term.casefold() for term in terms}
-        scored: list[tuple[str, float]] = []
-        for item_id, chunks in groups.items():
-            centroid = mean_vector([chunk.get("embedding") or [] for chunk in chunks])
-            item_terms = {
+            if item_id:
+                groups.setdefault(item_id, []).append(chunk)
+        query_terms = list(dict.fromkeys(term.casefold() for term in terms))
+        item_terms = {
+            item_id: {
                 str(term).casefold()
                 for chunk in chunks
                 for term in decode_terms(chunk.get("search_terms"))
             }
-            overlap = len(query_terms & item_terms) / max(1, len(query_terms))
-            scored.append((item_id, cosine(query_embedding, centroid) + overlap))
+            for item_id, chunks in groups.items()
+        }
+        total = max(1, len(groups))
+        idf = {
+            term: math.log(1 + total / (1 + sum(term in found for found in item_terms.values())))
+            for term in query_terms
+        }
+        possible = sum(idf.values()) or 1.0
+        scored: list[tuple[str, float]] = []
+        for item_id, chunks in groups.items():
+            centroid = mean_vector([chunk.get("embedding") or [] for chunk in chunks])
+            overlap = sum(idf[term] for term in query_terms if term in item_terms[item_id])
+            in_window = any(chunk.get("context_window") in wanted for chunk in chunks)
+            score = (
+                vector_weight * cosine(query_embedding, centroid)
+                + overlap / possible
+                + (WINDOW_BOOST if in_window else 0.0)
+            )
+            scored.append((item_id, score))
         scored.sort(key=lambda pair: pair[1], reverse=True)
         return scored[:limit]
+
+    def term_statistics(self, project_id: str, terms: list[str]) -> tuple[int, dict[str, int]]:
+        """(chunk count, {term: chunks whose search_terms contain it}) for the
+        whole project, so ranking an activated subset keeps project-wide term
+        rarity. ArcadeDB answers this with counts, not a load."""
+        wanted = {term.casefold() for term in terms}
+        counts = dict.fromkeys(wanted, 0)
+        total = 0
+        for chunk in self.list_nodes(project_id, "KnowledgeChunk", 1_000_000):
+            total += 1
+            found = {str(term).casefold() for term in decode_terms(chunk.get("search_terms"))}
+            for term in wanted & found:
+                counts[term] += 1
+        return total, counts
 
     def neighbour_items(
         self, project_id: str, item_ids: list[str], *, limit: int = 10

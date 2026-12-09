@@ -41,6 +41,10 @@ jobs:
       # raise it as cases are fixed, never lower it to land a change.
       - name: Briefing eval
         run: python evals/briefing_eval.py --min-pass 0.9
+      # HCAG activation must find what the full project load finds (same
+      # cases plus 400 distractor sources). Recall may not drop at all.
+      - name: Activation eval
+        run: python evals/activation_eval.py --distractors 400 --max-recall-drop 0
 
   frontend:
     name: Frontend (tests, typecheck, build)

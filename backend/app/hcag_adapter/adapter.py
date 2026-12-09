@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 import sys
 from collections import Counter
@@ -17,6 +18,8 @@ from .arcadedb_window_store import ArcadeDBWindowStore
 from .context_store import ProjectContextStore
 from .fallback import FallbackPlanner
 from .models import HCAGTrace, RouteResult
+
+logger = logging.getLogger(__name__)
 
 
 class HCAGAdapter:
@@ -164,6 +167,53 @@ class HCAGAdapter:
         self.backfill_status = {"status": "complete", **result}
         return result
 
+    def _retrieve(
+        self,
+        mode: str,
+        project_id: str,
+        query: str,
+        service_name: str | None,
+        route_window: str,
+        *,
+        rerank: bool,
+        shadow: bool,
+    ) -> list[GraphEvidence]:
+        """One retrieval, by full project load or by HCAG activation (HCAG_ACTIVATION)."""
+        from app.graph import activation
+        from app.graph.project_index import project_version
+
+        if mode == "on":
+            ranked, _ = activation.retrieve(
+                self.graph,
+                project_id,
+                query,
+                service_name,
+                limit=18,
+                rerank=rerank,
+                route_window=route_window,
+                project_version=str(project_version(project_id)),
+            )
+            return ranked
+        full = self.graph.retrieve_context(project_id, query, service_name, limit=18, rerank=rerank)
+        if mode == "shadow" and shadow:
+            # Served from the full load; activation only reports what it would
+            # have had as candidates. A shadow failure must never cost the answer.
+            try:
+                _, trace = activation.activate(
+                    self.graph,
+                    project_id,
+                    query,
+                    route_window=route_window,
+                    project_version=str(project_version(project_id)),
+                )
+                logger.info(
+                    "hcag_shadow %s",
+                    json.dumps({"project_id": project_id, **activation.shadow_report(full, trace)}),
+                )
+            except Exception:
+                logger.exception("hcag_shadow failed")
+        return full
+
     def route_query(self, project_id: str, query: str, *, persist: bool = True) -> RouteResult:
         cleaned = re.sub(r"^\s*@(runbook|orgmemory)\b", "", query, flags=re.IGNORECASE).strip()
 
@@ -301,16 +351,19 @@ class HCAGAdapter:
         plan = plan_query(route.resolved_query or query)
         merged: dict[str, GraphEvidence] = {}
         matches: dict[str, list[str]] = {}
+        mode = (settings.hcag_activation or "off").casefold()
         for query_index, retrieval_query in enumerate(plan.retrieval_queries):
             weight = 1.0 if query_index == 0 else 0.9
-            retrieved = self.graph.retrieve_context(
+            retrieved = self._retrieve(
+                mode,
                 project_id,
                 retrieval_query,
                 service_name or route.service_name,
-                limit=18,
+                route.context_window,
                 # The cross-encoder judges the question as asked; reranking each
                 # rewrite too cost ~7s apiece and timed out workspace answers.
                 rerank=query_index == 0,
+                shadow=query_index == 0,
             )
             for rank, item in enumerate(retrieved):
                 weighted_score = float(item.score or 0) * weight + max(0.0, 4.0 - rank * 0.15)

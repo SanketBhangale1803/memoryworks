@@ -359,10 +359,14 @@ L0 Workspace
 
 A question walks down it. Every step is a bounded query to the store:
 
-1. **Windows.** `route_query` picks the primary window; it and the project
-   window are always active (there are few enough to keep in memory).
-2. **Sources.** `activate_sources` returns the top ~30 KnowledgeItems in the
-   active windows by centroid similarity plus term overlap, computed in the
+1. **Windows.** `route_query` picks the primary window. When it picked a
+   specific one (not the `project_memory` default, where most sources live),
+   that window *raises* a source's score (`WINDOW_BOOST`). Windows never exclude
+   a source: routing is keyword based, and a policy filed in another window
+   still constrains the change.
+2. **Sources.** `activate_sources` returns the top ~30 KnowledgeItems by
+   centroid similarity plus the IDF-weighted share of query terms they contain
+   (a rare term such as `payments-service` outweighs `before`), computed in the
    database (ArcadeDB vector index on `KnowledgeItem.centroid`).
 3. **Spread.** `neighbour_items` follows graph edges one hop from those sources
    (file imports, service links, PRs that touched a file, the same thread) and
@@ -373,7 +377,10 @@ A question walks down it. Every step is a bounded query to the store:
    for the top 50 chunks project-wide, so a detail buried in a source whose
    centroid does not match is still found. Both candidate sets are merged.
 6. **Rank.** The existing `rank_records` (lexical + semantic + graph signals,
-   cross-encoder on the first query variant) scores a few hundred candidates.
+   cross-encoder on the first query variant) scores a few hundred candidates,
+   with term rarity taken from `term_statistics` for the whole project: rarity
+   measured inside the candidates is wrong, since they were chosen for
+   containing the query's terms.
 7. **Hot set.** Activated sources' chunks stay in a byte-budgeted LRU
    (`HCAG_ACTIVE_CACHE_MB`), so a conversation's follow-ups are free; nodes that
    keep activating stay warm and the rest decay (`memory_dynamics.py`).
@@ -391,6 +398,7 @@ overrides them with indexed queries):
 | `neighbour_items(project_id, item_ids, *, limit)` | `[item_id]` one hop away |
 | `chunks_for_items(project_id, item_ids)` | chunk records for those items only |
 | `nearest_chunks(project_id, query_embedding, *, limit)` | top chunk records by vector |
+| `term_statistics(project_id, terms)` | `(chunk count, {term: chunks containing it})` |
 
 `app/graph/activation.py` runs the walk. `HCAG_ACTIVATION` selects the path:
 `off` (full load, today), `shadow` (serve full load, also run activation and log
