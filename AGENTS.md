@@ -24,8 +24,23 @@ The memoryworks repo's project id is `prj_f11ab0522b5345daafb6`.
    `record_orgmemory_outcome(briefing_id, action=<64 chars max>,
    outcome=succeeded|partial|failed, target=<PR URL or "working tree">,
    reason=<what changed, files, tests run and their result, open questions>)`.
-4. **When MemoryWorks is unreachable** (Codex Cloud has no MCP), put the same report
-   in your PR description under `## MemoryWorks outcome`. Claude records it.
+4. **Without MCP (Codex Cloud):** use the same three calls over HTTPS, if the
+   environment provides `MEMORYWORKS_API_KEY` and allows `api.memoryworks.app`:
+
+   ```bash
+   H=(-H "Authorization: Bearer $MEMORYWORKS_API_KEY" -H "Content-Type: application/json")
+   API=https://api.memoryworks.app/api
+   curl -s "${H[@]}" "$API/work?project_id=prj_f11ab0522b5345daafb6&limit=10"
+   curl -s "${H[@]}" -X POST "$API/briefings" \
+     -d '{"task": "<your objective>", "project_id": "prj_f11ab0522b5345daafb6", "surface": "codex-cloud"}'
+   curl -s "${H[@]}" -X POST "$API/briefings/outcome" \
+     -d '{"briefing_id": "<id>", "action": "<64 chars max>", "outcome": "succeeded", "target": "<PR URL>", "surface": "codex-cloud", "reason": "<what changed, tests and results>"}'
+   ```
+
+   The REST work list returns full items (large); read `objective` and the
+   step-2 artifact `content`. Never print, log or commit the key.
+5. **When MemoryWorks is unreachable** by either route, put the same report in
+   your PR description under `## MemoryWorks outcome`. Claude records it.
 
 ## User constraints (always apply)
 
