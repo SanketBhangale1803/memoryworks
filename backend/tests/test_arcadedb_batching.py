@@ -477,7 +477,7 @@ def test_chunk_batch_marks_item_dirty_atomically_and_refreshes_its_centroid_once
 
 
 def test_activation_backfill_yields_logs_and_resumes_pending_pages(monkeypatch, caplog):
-    assert ArcadeDBGraphStore.ACTIVATION_BACKFILL_BATCH == 100
+    assert ArcadeDBGraphStore.ACTIVATION_BACKFILL_BATCH == 25
     monkeypatch.setattr(ArcadeDBGraphStore, "ACTIVATION_BACKFILL_BATCH", 1)
     events = []
     pauses = []

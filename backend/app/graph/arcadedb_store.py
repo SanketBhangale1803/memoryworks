@@ -11,7 +11,7 @@ from collections.abc import Iterator
 from collections.abc import Set as AbstractSet
 from contextlib import contextmanager, suppress
 from functools import cached_property
-from time import sleep
+from time import monotonic, sleep
 from typing import Any
 from uuid import uuid4
 
@@ -129,7 +129,7 @@ class ArcadeDBGraphStore(GraphStore):
     # document's chunks and edges commit in a few round trips, small enough that
     # one request stays a few megabytes even with embeddings in every chunk.
     BATCH_SIZE = 200
-    ACTIVATION_BACKFILL_BATCH = 100
+    ACTIVATION_BACKFILL_BATCH = 25
     ACTIVATION_BACKFILL_PAUSE = 0.25
 
     def __init__(self, client: ArcadeClient | None = None):
@@ -1059,6 +1059,7 @@ class ArcadeDBGraphStore(GraphStore):
         after = ""
         while True:
             activity.wait_for_answers(settings.connector_sync_yield_to_answers_seconds)
+            started = monotonic()
             rids = [
                 str(row["rid"])
                 for row in self.client.query(
@@ -1078,7 +1079,9 @@ class ArcadeDBGraphStore(GraphStore):
                 yield page
             done += len(page)
             logger.info("ArcadeDB activation backfill %s %d / %d", node_type, done, total)
-            sleep(self.ACTIVATION_BACKFILL_PAUSE)
+            # Rest at least as long as the page took: when ArcadeDB slows down
+            # (garbage collection near its heap limit) the backfill backs off.
+            sleep(max(self.ACTIVATION_BACKFILL_PAUSE, monotonic() - started))
             if len(rids) < self.ACTIVATION_BACKFILL_BATCH:
                 return
             after = f"@rid>{rids[-1]} AND "

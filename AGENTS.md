@@ -14,7 +14,7 @@ The memoryworks repo's project id is `prj_f11ab0522b5345daafb6`.
 
 1. **Find your task.** Call `orgmemory_list_work(project_id=prj_f11ab0522b5345daafb6, limit=10)`.
    It returns `{"items": [...], "count": n}`. Your task is the item whose
-   `objective` starts with your tag: `[GPT]`, `[SubQ]` or `[Claude]`. Its `brief`
+   `objective` starts with your tag: `[GPT]`, `[DeepSeek]` or `[Claude]`. Its `brief`
    field is your brief. Do not call `orgmemory_get_work`: its packet is over 100 KB.
 2. **Get a briefing before you change code.** Call
    `get_orgmemory_briefing(task=<your objective>, project_id=prj_f11ab0522b5345daafb6)`
@@ -49,7 +49,7 @@ The memoryworks repo's project id is `prj_f11ab0522b5345daafb6`.
   runs the full suite.
 - At most two branches: `main` and one for GPT.
   - GPT works on its own branch and opens one PR.
-  - Local agents (opencode/SubQ) edit the working tree on `main` and never commit,
+  - Local agents (opencode, currently DeepSeek V4.1 Flash) edit the working tree on `main` and never commit,
     push or create branches. Claude reviews and commits their changes.
 - Only edit the files your task says you own. Other agents are editing the rest.
 - Never touch `deploy/`, compose files, `.env*` or secrets. Never deploy.

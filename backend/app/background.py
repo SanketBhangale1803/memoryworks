@@ -22,9 +22,13 @@ from app import jobs
 from app.api.org_routes import watches
 from app.api.routes import connector_sync, graph, hcag
 from app.core.config import settings
+from app.graph.arcade_client import ArcadeDBUnavailable
 from app.ingestion.maintenance import sanitize_existing_index
 
 logger = logging.getLogger(__name__)
+
+BACKFILL_ATTEMPTS = 20
+BACKFILL_RETRY_SECONDS = 120
 
 
 async def _forever(name: str, step: Callable[[], object], idle_seconds: float) -> None:
@@ -59,10 +63,22 @@ def start(*, sanitize: bool = False) -> list[asyncio.Task]:
         # request path so health checks and answers are available immediately.
         backfill_activation = getattr(graph, "backfill_activation", None)
         if backfill_activation is not None:
-            try:
-                await asyncio.to_thread(backfill_activation)
-            except Exception:
-                logger.exception("ArcadeDB activation backfill failed")
+            # Finished rows leave the pending set, so a retry resumes where the
+            # last attempt stopped. A timeout means ArcadeDB is busy, not broken.
+            for attempt in range(BACKFILL_ATTEMPTS):
+                try:
+                    await asyncio.to_thread(backfill_activation)
+                    break
+                except ArcadeDBUnavailable:
+                    logger.warning(
+                        "ArcadeDB activation backfill paused (attempt %d of %d)",
+                        attempt + 1,
+                        BACKFILL_ATTEMPTS,
+                    )
+                    await asyncio.sleep(BACKFILL_RETRY_SECONDS)
+                except Exception:
+                    logger.exception("ArcadeDB activation backfill failed")
+                    break
         if sanitize:
             with suppress(Exception):
                 await asyncio.to_thread(sanitize_existing_index, graph, hcag)
