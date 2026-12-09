@@ -1054,27 +1054,34 @@ class ArcadeDBGraphStore(GraphStore):
         done = 0
         # Page by record id: ArcadeDB fails range scans on the unique `id`
         # index ("convertedKeys" is null). A RID only binds as a string, so it
-        # is validated and inlined.
+        # is validated and inlined. The sorted page selects RIDs alone; sorting
+        # rows with their vectors materialized every pending row and timed out.
         after = ""
         while True:
             activity.wait_for_answers(settings.connector_sync_yield_to_answers_seconds)
-            page = self.client.query(
-                f"SELECT @rid AS rid,id,project_id,{fields} FROM {node_type} "
-                f"WHERE {after}{pending} ORDER BY @rid LIMIT :limit",
-                {"limit": self.ACTIVATION_BACKFILL_BATCH},
-            )
-            if not page:
+            rids = [
+                str(row["rid"])
+                for row in self.client.query(
+                    f"SELECT @rid AS rid FROM {node_type} "
+                    f"WHERE {after}{pending} ORDER BY @rid LIMIT :limit",
+                    {"limit": self.ACTIVATION_BACKFILL_BATCH},
+                )
+            ]
+            if not rids:
                 return
-            yield page
+            if not all(_RID_RE.fullmatch(rid) for rid in rids):
+                raise ArcadeDBError("unexpected record id in activation backfill page")
+            page = self.client.query(
+                f"SELECT @rid AS rid,id,project_id,{fields} FROM [{','.join(rids)}] WHERE {pending}"
+            )
+            if page:
+                yield page
             done += len(page)
             logger.info("ArcadeDB activation backfill %s %d / %d", node_type, done, total)
             sleep(self.ACTIVATION_BACKFILL_PAUSE)
-            if len(page) < self.ACTIVATION_BACKFILL_BATCH:
+            if len(rids) < self.ACTIVATION_BACKFILL_BATCH:
                 return
-            rid = str(page[-1]["rid"])
-            if not _RID_RE.fullmatch(rid):
-                raise ArcadeDBError(f"unexpected record id {rid!r}")
-            after = f"@rid>{rid} AND "
+            after = f"@rid>{rids[-1]} AND "
 
     def _refresh_activation_item(self, project_id: str, item_id: str, revision: str | None) -> None:
         """Summarize one indexed source in pages, with a revision check at writeback."""

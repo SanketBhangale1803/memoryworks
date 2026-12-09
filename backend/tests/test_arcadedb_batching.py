@@ -502,22 +502,30 @@ def test_activation_backfill_yields_logs_and_resumes_pending_pages(monkeypatch, 
 
         def query(self, command, params=None, language="sql"):
             super().query(command, params, language)
-            chunks = "FROM KnowledgeChunk" in command
+            listed = re.search(r"FROM \[(#\d+):(\d+)\]", command)
+            chunks = "FROM KnowledgeChunk" in command or bool(listed and listed.group(1) == "#1")
             pending = self.pending_chunks if chunks else self.pending_items
             if "count(*)" in command:
                 return [{"n": len(pending)}]
-            if "ORDER BY @rid LIMIT :limit" not in command:
+            if "ORDER BY @rid LIMIT :limit" in command or listed:
+                assert (
+                    "embedding_dimensions IS NULL" in command
+                    if chunks
+                    else "activation_chunk_count IS NULL" in command
+                )
+            if "ORDER BY @rid LIMIT :limit" in command:
+                # The sorted page carries record ids only, never vectors.
+                assert command.startswith("SELECT @rid AS rid FROM")
+                assert events[-1] == "wait"
+                events.append("page")
+                assert params["limit"] == 1
+                after = re.search(r"@rid>#\d+:(\d+) AND", command)
+                ids = [id_ for id_ in pending if not after or rid_of[id_] > int(after.group(1))]
+                prefix = "#1" if chunks else "#2"
+                return [{"rid": f"{prefix}:{rid_of[ids[0]]}"}] if ids else []
+            if not listed:
                 return []
-            assert events[-1] == "wait"
-            events.append("page")
-            assert params["limit"] == 1
-            assert (
-                "embedding_dimensions IS NULL" in command
-                if chunks
-                else "activation_chunk_count IS NULL" in command
-            )
-            after = re.search(r"@rid>#\d+:(\d+) AND", command)
-            ids = [id_ for id_ in pending if not after or rid_of[id_] > int(after.group(1))]
+            ids = [id_ for id_ in pending if rid_of[id_] == int(listed.group(2))]
             if not ids:
                 return []
             if chunks:
