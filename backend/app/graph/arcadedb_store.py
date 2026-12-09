@@ -65,6 +65,7 @@ _PROJECT_EDGE_SOURCES: tuple[tuple[str, str], ...] = (("Project", "id"),) + tupl
 
 _CHUNK_ACTIVATION_ARRAYS = ("embedding", "unindexed_embedding", "activation_terms")
 _EMBEDDING_PROJECTION = "ifnull(embedding, unindexed_embedding) AS embedding"
+_RID_RE = re.compile(r"#\d+:\d+")
 _DIMENSION_MISMATCH = re.compile(r"does not match index dimension (\d+)")
 
 
@@ -1051,13 +1052,16 @@ class ArcadeDBGraphStore(GraphStore):
         if not total:
             return
         done = 0
-        cursor = ""
+        # Page by record id: ArcadeDB fails range scans on the unique `id`
+        # index ("convertedKeys" is null). A RID only binds as a string, so it
+        # is validated and inlined.
+        after = ""
         while True:
             activity.wait_for_answers(settings.connector_sync_yield_to_answers_seconds)
             page = self.client.query(
-                f"SELECT id,project_id,{fields} FROM {node_type} WHERE id>:cursor AND {pending} "
-                "ORDER BY id LIMIT :limit",
-                {"cursor": cursor, "limit": self.ACTIVATION_BACKFILL_BATCH},
+                f"SELECT @rid AS rid,id,project_id,{fields} FROM {node_type} "
+                f"WHERE {after}{pending} ORDER BY @rid LIMIT :limit",
+                {"limit": self.ACTIVATION_BACKFILL_BATCH},
             )
             if not page:
                 return
@@ -1067,7 +1071,10 @@ class ArcadeDBGraphStore(GraphStore):
             sleep(self.ACTIVATION_BACKFILL_PAUSE)
             if len(page) < self.ACTIVATION_BACKFILL_BATCH:
                 return
-            cursor = page[-1]["id"]
+            rid = str(page[-1]["rid"])
+            if not _RID_RE.fullmatch(rid):
+                raise ArcadeDBError(f"unexpected record id {rid!r}")
+            after = f"@rid>{rid} AND "
 
     def _refresh_activation_item(self, project_id: str, item_id: str, revision: str | None) -> None:
         """Summarize one indexed source in pages, with a revision check at writeback."""

@@ -9,6 +9,7 @@ and listing walks out from the project's indexed vertices.
 from __future__ import annotations
 
 import math
+import re
 from typing import Any
 
 import pytest
@@ -493,6 +494,8 @@ def test_activation_backfill_yields_logs_and_resumes_pending_pages(monkeypatch, 
 
     monkeypatch.setattr(arcadedb_store, "sleep", pause)
 
+    rid_of = {"c1": 1, "c2": 2, "i": 1}
+
     class LegacyClient(FakeClient):
         pending_chunks = ["c1", "c2"]
         pending_items = ["i"]
@@ -503,22 +506,24 @@ def test_activation_backfill_yields_logs_and_resumes_pending_pages(monkeypatch, 
             pending = self.pending_chunks if chunks else self.pending_items
             if "count(*)" in command:
                 return [{"n": len(pending)}]
-            if not params or "cursor" not in params:
+            if "ORDER BY @rid LIMIT :limit" not in command:
                 return []
             assert events[-1] == "wait"
             events.append("page")
-            assert params["limit"] == 1 and "ORDER BY id LIMIT :limit" in command
+            assert params["limit"] == 1
             assert (
                 "embedding_dimensions IS NULL" in command
                 if chunks
                 else "activation_chunk_count IS NULL" in command
             )
-            ids = [id_ for id_ in pending if id_ > params["cursor"]]
+            after = re.search(r"@rid>#\d+:(\d+) AND", command)
+            ids = [id_ for id_ in pending if not after or rid_of[id_] > int(after.group(1))]
             if not ids:
                 return []
             if chunks:
                 return [
                     {
+                        "rid": f"#1:{rid_of[ids[0]]}",
                         "id": ids[0],
                         "project_id": "p",
                         "embedding": "[1.0, 0.0]" if ids[0] == "c1" else "[0.0, 1.0, 0.0]",
@@ -527,6 +532,7 @@ def test_activation_backfill_yields_logs_and_resumes_pending_pages(monkeypatch, 
                 ]
             return [
                 {
+                    "rid": "#2:1",
                     "id": "i",
                     "project_id": "p",
                     "source_type": "slack",
