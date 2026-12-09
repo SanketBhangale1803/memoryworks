@@ -130,6 +130,67 @@ class GraphStore(ABC):
             )
         ]
 
+    # --- HCAG activation (docs/ARCHITECTURE.md, "HCAG activation") -------------
+    # A question loads only the sources it activates. These defaults scan the
+    # store and exist so every implementation (and the in-memory test store)
+    # supports the walk; ArcadeDB overrides them with indexed queries.
+
+    def activate_sources(
+        self,
+        project_id: str,
+        query_embedding: list[float],
+        terms: list[str],
+        *,
+        windows: list[str] | None = None,
+        limit: int = 30,
+    ) -> list[tuple[str, float]]:
+        """Top KnowledgeItems for a question: centroid similarity plus term overlap,
+        restricted to the active context windows when any are given."""
+        wanted = set(windows or [])
+        groups: dict[str, list[dict[str, Any]]] = {}
+        for chunk in self.list_nodes(project_id, "KnowledgeChunk", 1_000_000):
+            item_id = str(chunk.get("item_id") or "")
+            if not item_id or (wanted and chunk.get("context_window") not in wanted):
+                continue
+            groups.setdefault(item_id, []).append(chunk)
+        query_terms = {term.casefold() for term in terms}
+        scored: list[tuple[str, float]] = []
+        for item_id, chunks in groups.items():
+            centroid = mean_vector([chunk.get("embedding") or [] for chunk in chunks])
+            item_terms = {
+                str(term).casefold()
+                for chunk in chunks
+                for term in decode_terms(chunk.get("search_terms"))
+            }
+            overlap = len(query_terms & item_terms) / max(1, len(query_terms))
+            scored.append((item_id, cosine(query_embedding, centroid) + overlap))
+        scored.sort(key=lambda pair: pair[1], reverse=True)
+        return scored[:limit]
+
+    def neighbour_items(
+        self, project_id: str, item_ids: list[str], *, limit: int = 10
+    ) -> list[str]:
+        """KnowledgeItems one graph hop from these (same file's imports, the
+        services they mention, PRs that touched them). Default: none."""
+        return []
+
+    def chunks_for_items(self, project_id: str, item_ids: list[str]) -> list[dict[str, Any]]:
+        """Chunk records of the given sources only."""
+        wanted = set(item_ids)
+        return [
+            chunk
+            for chunk in self.list_nodes(project_id, "KnowledgeChunk", 1_000_000)
+            if chunk.get("item_id") in wanted
+        ]
+
+    def nearest_chunks(
+        self, project_id: str, query_embedding: list[float], *, limit: int = 50
+    ) -> list[dict[str, Any]]:
+        """Project-wide top chunks by vector similarity (the recall lane)."""
+        chunks = self.list_nodes(project_id, "KnowledgeChunk", 1_000_000)
+        chunks.sort(key=lambda c: cosine(query_embedding, c.get("embedding") or []), reverse=True)
+        return chunks[:limit]
+
     @abstractmethod
     def retrieve_context(
         self,
@@ -185,3 +246,34 @@ class GraphStore(ABC):
 
     @abstractmethod
     def reset(self) -> None: ...
+
+
+def mean_vector(vectors: list[list[float]]) -> list[float]:
+    vectors = [vector for vector in vectors if vector]
+    if not vectors:
+        return []
+    width = len(vectors[0])
+    vectors = [vector for vector in vectors if len(vector) == width]
+    return [sum(values) / len(vectors) for values in zip(*vectors, strict=True)]
+
+
+def cosine(left: list[float], right: list[float]) -> float:
+    if not left or not right or len(left) != len(right):
+        return 0.0
+    dot = sum(a * b for a, b in zip(left, right, strict=True))
+    norm = (sum(a * a for a in left) ** 0.5) * (sum(b * b for b in right) ** 0.5)
+    return dot / norm if norm else 0.0
+
+
+def decode_terms(value: Any) -> list[str]:
+    if isinstance(value, list):
+        return [str(term) for term in value]
+    if isinstance(value, str) and value.startswith("["):
+        import json
+
+        try:
+            decoded = json.loads(value)
+        except ValueError:
+            return []
+        return [str(term) for term in decoded] if isinstance(decoded, list) else []
+    return []

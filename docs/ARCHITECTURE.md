@@ -334,6 +334,84 @@ recording the principal, authorized teams, selected memories and evidence, the
 exact compiled context, active skills, the source version vector, the token
 budget, and the retrieval trace — so any answer's context is reproducible.
 
+### HCAG activation: load only what a question activates
+
+HCAG (hierarchical context activation graph) exists so that a question loads the
+part of memory it activates, never the whole project. Until Phase A ships, the
+code does not do this: the planner routes a question to a context window, then
+`ArcadeDBGraphStore.retrieve_context` calls `rank_prepared(self._prepared(project_id))`,
+which loads every chunk of the project into the API (~30 KB each) and scores
+them all. That full load is the reason for `graph_index_max_project_chunks`
+(25k), the 2026-12-02 out-of-memory crash, and ArcadeDB/API memory pressure.
+
+The hierarchy, smallest at the top:
+
+```text
+L0 Workspace
+ └ L1 Project
+    └ L2 ContextWindow  domain.subdomain (project, policy, decision, ownership,
+    │                   temporal, deployment, incident, service)          ~dozens
+    └ L3 Source         KnowledgeItem: one file, doc, PR, thread; carries a
+    │                   centroid vector (mean of its chunk vectors) and
+    │                   its top search terms                              ~thousands
+    └ L4 Chunk          KnowledgeChunk: leaf text + vector + item_id      loaded on activation
+```
+
+A question walks down it. Every step is a bounded query to the store:
+
+1. **Windows.** `route_query` picks the primary window; it and the project
+   window are always active (there are few enough to keep in memory).
+2. **Sources.** `activate_sources` returns the top ~30 KnowledgeItems in the
+   active windows by centroid similarity plus term overlap, computed in the
+   database (ArcadeDB vector index on `KnowledgeItem.centroid`).
+3. **Spread.** `neighbour_items` follows graph edges one hop from those sources
+   (file imports, service links, PRs that touched a file, the same thread) and
+   adds up to ~10 more sources.
+4. **Leaves.** `chunks_for_items` loads the chunks of the activated sources
+   only (`KnowledgeChunk.item_id` is indexed).
+5. **Recall lane.** In parallel, `nearest_chunks` asks the chunk vector index
+   for the top 50 chunks project-wide, so a detail buried in a source whose
+   centroid does not match is still found. Both candidate sets are merged.
+6. **Rank.** The existing `rank_records` (lexical + semantic + graph signals,
+   cross-encoder on the first query variant) scores a few hundred candidates.
+7. **Hot set.** Activated sources' chunks stay in a byte-budgeted LRU
+   (`HCAG_ACTIVE_CACHE_MB`), so a conversation's follow-ups are free; nodes that
+   keep activating stay warm and the rest decay (`memory_dynamics.py`).
+
+Memory per question is a few hundred chunks whatever the project size, so the
+25k cap goes away and one oversized source cannot take the API down (the
+admission gate below keeps it out in the first place).
+
+**Store interface** (`app/graph/base.py`; defaults work on any store, ArcadeDB
+overrides them with indexed queries):
+
+| Method | Returns |
+|---|---|
+| `activate_sources(project_id, query_embedding, terms, *, windows, limit)` | `[(item_id, score)]` |
+| `neighbour_items(project_id, item_ids, *, limit)` | `[item_id]` one hop away |
+| `chunks_for_items(project_id, item_ids)` | chunk records for those items only |
+| `nearest_chunks(project_id, query_embedding, *, limit)` | top chunk records by vector |
+
+`app/graph/activation.py` runs the walk. `HCAG_ACTIVATION` selects the path:
+`off` (full load, today), `shadow` (serve full load, also run activation and log
+the overlap of their top results), `on` (serve activation; full load is never
+built). It ships `on` only after `shadow` shows recall at or above the full
+load on `evals/briefing_eval.py` (92% recall, MRR 0.86 on 2026-12-08) and on
+logged production questions.
+
+**Admission gate** (`app/ingestion/admission.py`, called by
+`IngestionService.ingest_item` for every connector): rejects content that is
+not text (magic bytes, share of replacement and control characters), caps one
+source at `MAX_CHUNKS_PER_SOURCE` chunks (beyond that it indexes the outline
+and the opening and marks the source partially indexed), and enforces a
+per-workspace chunk quota. On 2026-12-08 five photos and a video imported from
+Drive before the 2026-10-06 type filter had become 47,892 of the SAP space's
+48,084 chunks.
+
+**Deletes** mark a source removed (it leaves search at once) and a background
+job frees its chunks in small batches by record id; deleting one chunk costs
+~0.25 s in ArcadeDB, so a large source must never be deleted inside a request.
+
 ---
 
 ## Answers: the ask pipeline
