@@ -1,10 +1,15 @@
 import json
+import sqlite3
 
 import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
 
+from app.api import routes
 from app.audit import AuditService
+from app.auth.app_auth import create_dev_session
 from app.core.config import settings
-from app.core.database import connect, new_id, utcnow
+from app.core.database import SCHEMA, _migrate_columns, connect, new_id, utcnow
 from app.hcag_adapter import HCAGAdapter
 from app.ingestion import IngestionService
 from app.memory import CompanyBrainService
@@ -62,6 +67,138 @@ def test_memory_work_creates_source_backed_portable_agent_packet(graph):
         "deliverable",
         "verification",
     }
+
+
+def _assignment_project(ingestion, *, workspace_id=""):
+    project_id = ingestion.create_project("Orion checkout", workspace_id=workspace_id)
+    ingestion.ingest_item(
+        project_id,
+        "report",
+        "Orion release plan",
+        "Orion checkout cannot ship before database migration M42. The Platform team owns M42.",
+        source_id="doc:orion-release",
+    )
+    return project_id
+
+
+def test_worker_assignment_moves_through_execution_and_verification(graph, monkeypatch):
+    ingestion, work = _services(graph)
+    session = create_dev_session("work-owner@example.test", "Work owner")
+    project_id = _assignment_project(ingestion, workspace_id=session["user"]["active_workspace_id"])
+    monkeypatch.setattr(routes, "memory_work", work)
+    app = FastAPI()
+    app.include_router(routes.router)
+    client = TestClient(app, headers={"Authorization": f"Bearer {session['token']}"})
+    response = client.post(
+        "/api/work",
+        json={
+            "project_id": project_id,
+            "objective": "Prepare the Orion checkout migration M42 brief.",
+            "worker": "GPT",
+        },
+    )
+    assert response.status_code == 200, response.text
+    assigned = response.json()
+    assert assigned["worker"] == "GPT"
+    assert assigned["status"] == "assigned", assigned["context"]
+    assert assigned["artifact_id"]
+    assert [(step["step_type"], step["status"]) for step in assigned["steps"]] == [
+        ("context", "completed"),
+        ("deliverable", "completed"),
+        ("worker_execution", "waiting"),
+        ("verification", "waiting"),
+    ]
+    execute, verify = assigned["steps"][2:]
+    assert execute["connector"] == "GPT"
+    complete_path = f"/api/work/{assigned['id']}/steps"
+    assert client.post(f"{complete_path}/{verify['id']}/complete", json={}).status_code == 400
+
+    result = client.post(
+        f"{complete_path}/{execute['id']}/complete", json={"output": {"evidence": "Release brief"}}
+    )
+    assert result.status_code == 200, result.text
+    review = result.json()
+    assert review["status"] == "in_review"
+    assert review["steps"][2]["status"] == "completed"
+    assert review["steps"][3]["status"] == "waiting"
+    listed = client.get("/api/work", params={"project_id": project_id}).json()
+    assert (listed[0]["worker"], listed[0]["status"]) == ("GPT", "in_review")
+
+    result = client.post(
+        f"{complete_path}/{verify['id']}/complete", json={"output": {"checks": "passed"}}
+    )
+    assert result.status_code == 200, result.text
+    completed = result.json()
+    assert completed["status"] == "completed"
+    assert completed["steps"][3]["status"] == "completed"
+    assert [event["payload"]["status"] for event in completed["events"]] == [
+        "assigned",
+        "in_review",
+        "completed",
+    ]
+
+
+@pytest.mark.parametrize("position", [2, 3])
+def test_worker_can_report_failure_during_execution_or_verification(graph, position):
+    ingestion, work = _services(graph)
+    assigned = work.create(
+        _assignment_project(ingestion),
+        "Prepare the Orion checkout migration M42 brief.",
+        worker="Claude",
+    )
+    work_id = assigned["id"]
+    if position == 3:
+        work.complete_step(work_id, assigned["steps"][2]["id"], {}, "Claude")
+    failed_step = assigned["steps"][position]["id"]
+    output = {"outcome": "failed", "reason": "Migration evidence could not be verified"}
+    failed = work.complete_step(work_id, failed_step, output, "Claude")
+
+    assert failed["status"] == "failed"
+    assert failed["steps"][position]["status"] == "failed"
+    assert failed["steps"][position]["output"] == output
+    assert failed["events"][-1]["event_type"] == "step.failed"
+    assert failed["events"][-1]["payload"]["status"] == "failed"
+    if position == 2:
+        assert failed["steps"][3]["status"] == "waiting"
+        with pytest.raises(ValueError, match="in_review"):
+            work.complete_step(work_id, failed["steps"][3]["id"], {}, "Claude")
+    with pytest.raises(ValueError):
+        work.complete_step(work_id, failed_step, {}, "Claude")
+    assert work.get(work_id, detail="full")["events"] == failed["events"]
+
+
+def test_worker_assignment_is_blocked_when_context_is_insufficient(graph):
+    ingestion, work = _services(graph)
+    result = work.create(
+        ingestion.create_project("Empty project"),
+        "Prepare the Orion checkout migration M42 brief.",
+        worker="DeepSeek",
+    )
+    assert result["worker"] == "DeepSeek"
+    assert result["status"] == "blocked_context"
+    assert [(step["step_type"], step["status"]) for step in result["steps"]] == [
+        ("context", "blocked")
+    ]
+
+
+def test_existing_work_rows_default_to_no_worker_after_migration():
+    with sqlite3.connect(":memory:") as conn:
+        conn.executescript(SCHEMA)
+        conn.execute("ALTER TABLE memory_work DROP COLUMN worker")
+        conn.execute(
+            "INSERT INTO projects(id,name,status,created_at,updated_at) "
+            "VALUES ('prj','Existing project','ready','then','then')"
+        )
+        conn.execute(
+            """INSERT INTO memory_work(id,project_id,objective,status,created_at,updated_at)
+            VALUES ('old','prj','Prepare brief','completed','then','then')"""
+        )
+        _migrate_columns(conn)
+        _migrate_columns(conn)
+        assert conn.execute("SELECT worker,status FROM memory_work WHERE id='old'").fetchone() == (
+            "",
+            "completed",
+        )
 
 
 def test_approved_slack_work_posts_exact_visible_message_and_records_permalink(graph):

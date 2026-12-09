@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import json
 import re
+import sqlite3
+from contextlib import nullcontext
 from typing import Any
 
 from app.audit import AuditService
@@ -107,6 +109,7 @@ class MemoryWorkService:
         project_id: str,
         objective: str,
         *,
+        worker: str = "",
         workspace_id: str = "",
         requested_by: str = "",
         workspace_project_ids: list[str] | None = None,
@@ -114,10 +117,13 @@ class MemoryWorkService:
         allowed_team_ids: list[str] | None = None,
     ) -> dict[str, Any]:
         objective = " ".join(objective.split())
+        worker = worker.strip()
         work_id = new_id("work")
         connector = self._connector(objective)
         external_action = self._requires_external_action(objective, connector)
-        direct_slack_notification = connector == "slack" and self._is_direct_notification(objective)
+        direct_slack_notification = (
+            not worker and connector == "slack" and self._is_direct_notification(objective)
+        )
         if direct_slack_notification:
             context = {
                 "answer": (
@@ -186,14 +192,14 @@ class MemoryWorkService:
         status = (
             "blocked_context"
             if not sufficient
-            else "awaiting_approval" if external_action else "completed"
+            else "assigned" if worker else "awaiting_approval" if external_action else "completed"
         )
         with connect() as conn:
             conn.execute(
                 """INSERT INTO memory_work
                 (id,workspace_id,project_id,objective,status,requested_by,target_connector,
-                 context_envelope_id,artifact_id,confidence,context_json,created_at,updated_at)
-                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                 context_envelope_id,artifact_id,confidence,context_json,created_at,updated_at,worker)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (
                     work_id,
                     workspace_id,
@@ -208,6 +214,7 @@ class MemoryWorkService:
                     json.dumps(bounded_context),
                     now,
                     now,
+                    worker,
                 ),
             )
         self._step(
@@ -265,7 +272,25 @@ class MemoryWorkService:
                 "action_only": direct_slack_notification,
             },
         )
-        if external_action:
+        if worker:
+            self._step(
+                work_id,
+                3,
+                "worker_execution",
+                "Execute assigned work",
+                "The assigned worker uses the brief and reports the result and exact evidence.",
+                "waiting",
+                connector=worker,
+            )
+            self._step(
+                work_id,
+                4,
+                "verification",
+                "Verify the worker result",
+                "Review the reported result and evidence after execution completes.",
+                "waiting",
+            )
+        elif external_action:
             risk = "high" if self._contains_any(objective, HIGH_RISK_TERMS) else "medium"
             self._step(
                 work_id,
@@ -331,6 +356,7 @@ class MemoryWorkService:
                 "status": status,
                 "connector": connector,
                 "artifact_id": artifact.get("id", ""),
+                **({"worker": worker} if worker else {}),
             },
         )
         self.audit.record(
@@ -576,7 +602,8 @@ class MemoryWorkService:
         completed_by: str,
     ) -> dict[str, Any]:
         step = row(
-            "SELECT * FROM memory_work_steps WHERE id=? AND work_id=?",
+            """SELECT s.*, w.worker FROM memory_work_steps s
+            JOIN memory_work w ON w.id=s.work_id WHERE s.id=? AND s.work_id=?""",
             (step_id, work_id),
         )
         if not step:
@@ -585,6 +612,8 @@ class MemoryWorkService:
             raise ValueError("Consequential work must be approved before completion")
         if step["status"] in {"denied", "completed"}:
             raise ValueError(f"Work step is already {step['status']}")
+        if step["worker"]:
+            return self._complete_assigned_step(step, output, completed_by)
         now = utcnow()
         with connect() as conn:
             conn.execute(
@@ -613,6 +642,60 @@ class MemoryWorkService:
             f"{step['title']} completed and reported evidence.",
             {"step_id": step_id, "completed_by": completed_by, "output": output},
         )
+        return self.get(work_id, detail="full") or {}
+
+    def _complete_assigned_step(
+        self, step: dict[str, Any], output: dict[str, Any], completed_by: str
+    ) -> dict[str, Any]:
+        if step["step_type"] == "worker_execution":
+            previous, status = "assigned", "in_review"
+        elif step["step_type"] == "verification":
+            previous, status = "in_review", "completed"
+        else:
+            raise ValueError("Only execution and verification can be reported for assigned work")
+
+        failed = output.get("outcome") == "failed"
+        step_status = "failed" if failed else "completed"
+        work_status = "failed" if failed else status
+        work_id, step_id = step["work_id"], step["id"]
+        now = utcnow()
+        with connect() as conn:
+            changed = conn.execute(
+                """UPDATE memory_work_steps SET status=?,output_json=?,resolved_by=?,updated_at=?
+                WHERE id=? AND work_id=? AND status='waiting'
+                AND EXISTS (SELECT 1 FROM memory_work WHERE id=? AND status=?)""",
+                (
+                    step_status,
+                    json.dumps(output),
+                    completed_by,
+                    now,
+                    step_id,
+                    work_id,
+                    work_id,
+                    previous,
+                ),
+            )
+            if changed.rowcount != 1:
+                raise ValueError(
+                    f"This work step can only be reported while the work is {previous}"
+                )
+            conn.execute(
+                "UPDATE memory_work SET status=?,updated_at=? WHERE id=?",
+                (work_status, now, work_id),
+            )
+            self._event(
+                work_id,
+                f"step.{step_status}",
+                f"{step['title']} was reported as {step_status}.",
+                {
+                    "step_id": step_id,
+                    "completed_by": completed_by,
+                    "output": output,
+                    "previous_status": previous,
+                    "status": work_status,
+                },
+                conn=conn,
+            )
         return self.get(work_id, detail="full") or {}
 
     def _save_work_package(
@@ -844,9 +927,17 @@ class MemoryWorkService:
                 ),
             )
 
-    def _event(self, work_id: str, event_type: str, summary: str, payload: dict[str, Any]) -> None:
-        with connect() as conn:
-            conn.execute(
+    def _event(
+        self,
+        work_id: str,
+        event_type: str,
+        summary: str,
+        payload: dict[str, Any],
+        *,
+        conn: sqlite3.Connection | None = None,
+    ) -> None:
+        with connect() if conn is None else nullcontext(conn) as event_conn:
+            event_conn.execute(
                 "INSERT INTO memory_work_events VALUES (?,?,?,?,?,?)",
                 (
                     new_id("wevt"),

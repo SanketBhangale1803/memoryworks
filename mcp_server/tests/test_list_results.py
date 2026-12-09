@@ -37,12 +37,14 @@ WORK = [
 ]
 
 
-def _call(monkeypatch, name, arguments, payload):
+def _call(monkeypatch, name, arguments, payload, *, scope="read", requests=None):
     monkeypatch.setattr(
-        server, "get_access_token", lambda: SimpleNamespace(token="t", scopes=["read"])
+        server, "get_access_token", lambda: SimpleNamespace(token="t", scopes=[scope])
     )
 
     def request(method, url, **kwargs):
+        if requests is not None:
+            requests.append((method, httpx.URL(url).path, kwargs["json"]))
         return httpx.Response(200, json=payload, request=httpx.Request(method, url))
 
     monkeypatch.setattr(server.httpx, "request", request)
@@ -66,6 +68,42 @@ def test_list_work_items_are_summaries_with_the_brief(monkeypatch):
     assert item["brief"].startswith("# Brief 0")
     assert "steps" not in item and "context" not in item
     assert len(content[0].text) < 3_000
+
+
+def test_list_work_summaries_show_worker_and_status(monkeypatch):
+    work = [dict(WORK[0], worker="GPT", status="assigned"), WORK[1]]
+    content = _call(monkeypatch, "orgmemory_list_work", {}, work)
+    first, second = json.loads(content[0].text)["items"]
+    assert (first["worker"], first["status"]) == ("GPT", "assigned")
+    assert (second["worker"], second["status"]) == ("", "completed")
+
+
+def test_create_and_complete_work_forward_assignment_and_failure(monkeypatch):
+    requests = []
+    _call(
+        monkeypatch,
+        "orgmemory_create_work",
+        {"project_id": "prj_x", "objective": "Prepare brief", "worker": "GPT"},
+        {"id": "work_x", "worker": "GPT", "status": "assigned"},
+        scope="write",
+        requests=requests,
+    )
+    _call(
+        monkeypatch,
+        "orgmemory_complete_work_step",
+        {"work_id": "work_x", "step_id": "step_x", "output": {"outcome": "failed"}},
+        {"id": "work_x", "status": "failed"},
+        scope="write",
+        requests=requests,
+    )
+    assert requests == [
+        (
+            "POST",
+            "/api/work",
+            {"project_id": "prj_x", "objective": "Prepare brief", "worker": "GPT"},
+        ),
+        ("POST", "/api/work/work_x/steps/step_x/complete", {"output": {"outcome": "failed"}}),
+    ]
 
 
 def test_other_list_tools_return_one_object(monkeypatch):

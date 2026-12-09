@@ -400,12 +400,12 @@ def orgmemory_list_skills(project_id: str, status: str = "current") -> dict:
 
 
 @mcp.tool(annotations=APPEND_ONLY, meta={"orgmemory/toolKind": "write"})
-def orgmemory_create_work(project_id: str, objective: str) -> dict:
-    """Create a source-backed work package for an AI worker from an outcome."""
+def orgmemory_create_work(project_id: str, objective: str, worker: str = "") -> dict:
+    """Create a source-backed work package. Supply a worker to track execution and review."""
     return call(
         "POST",
         "/api/work",
-        {"project_id": project_id, "objective": objective},
+        {"project_id": project_id, "objective": objective, "worker": worker},
         required_scope="write",
     )
 
@@ -443,7 +443,7 @@ def orgmemory_resolve_work_step(
 
 @mcp.tool(annotations=APPEND_ONLY, meta={"orgmemory/toolKind": "write"})
 def orgmemory_complete_work_step(work_id: str, step_id: str, output: dict[str, Any]) -> dict:
-    """Report a worker result and exact output evidence back to MemoryWorks."""
+    """Report execution or verification evidence. Set output.outcome to 'failed' to report failure."""
     return call(
         "POST",
         f"/api/work/{work_id}/steps/{step_id}/complete",
@@ -503,6 +503,7 @@ def _work_summary(item: dict) -> dict:
         "id": item.get("id"),
         "objective": item.get("objective"),
         "status": item.get("status"),
+        "worker": item.get("worker") or "",
         "project_id": item.get("project_id"),
         "created_at": item.get("created_at"),
         "updated_at": item.get("updated_at"),

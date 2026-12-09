@@ -3086,9 +3086,13 @@ def _briefing_project_ids(principal: dict) -> list[str]:
     ]
 
 
+class MemoryWorkAssignmentRequest(MemoryWorkCreateRequest):
+    worker: str = ""
+
+
 @router.post("/work")
 def create_memory_work(
-    request: MemoryWorkCreateRequest,
+    request: MemoryWorkAssignmentRequest,
     authorization: str | None = Header(default=None),
 ):
     principal = _authorize_project(request.project_id, authorization, write=True)
@@ -3097,6 +3101,7 @@ def create_memory_work(
         return memory_work.create(
             request.project_id,
             request.objective,
+            worker=request.worker,
             workspace_id=principal["active_workspace_id"],
             requested_by=principal.get("display_name") or principal["id"],
             workspace_project_ids=sorted(visible or []),

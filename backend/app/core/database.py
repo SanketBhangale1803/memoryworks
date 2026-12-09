@@ -480,6 +480,7 @@ CREATE TABLE IF NOT EXISTS memory_work (
   target_connector TEXT NOT NULL DEFAULT '', context_envelope_id TEXT NOT NULL DEFAULT '',
   artifact_id TEXT NOT NULL DEFAULT '', confidence REAL NOT NULL DEFAULT 0,
   context_json TEXT NOT NULL DEFAULT '{}', created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+  worker TEXT NOT NULL DEFAULT '',
   FOREIGN KEY(project_id) REFERENCES projects(id) ON DELETE CASCADE
 );
 CREATE TABLE IF NOT EXISTS memory_work_steps (
@@ -759,6 +760,7 @@ def _migrate_columns(conn: sqlite3.Connection) -> None:
         ("action_events", {"idempotency_key": "TEXT NOT NULL DEFAULT ''"}),
         ("outcome_events", {"idempotency_key": "TEXT NOT NULL DEFAULT ''"}),
         ("mcp_refresh_tokens", {"grant_id": "TEXT NOT NULL DEFAULT ''"}),
+        ("memory_work", {"worker": "TEXT NOT NULL DEFAULT ''"}),
     ):
         columns = {record[1] for record in conn.execute(f"PRAGMA table_info({table})")}
         for name, definition in additions.items():
