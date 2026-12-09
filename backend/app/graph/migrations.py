@@ -172,6 +172,18 @@ EDGE_TYPES = [
     "SKILL_DERIVED_FROM_MEMORY",
 ]
 
+# ArcadeDB vector indexes have a fixed width. Current providers range from
+# the 96-dimensional fallback to OpenAI's 3072-dimensional embeddings.
+ACTIVATION_VECTOR_DIMENSIONS = 3072
+_VECTOR_OPTIONS = (
+    f"{{dimensions: {ACTIVATION_VECTOR_DIMENSIONS}, similarity: 'COSINE', "
+    "storeVectorsInGraph: false}"
+)
+CHUNK_VECTOR_INDEX = (
+    "CREATE INDEX IF NOT EXISTS ON KnowledgeChunk (embedding) LSM_VECTOR "
+    f"METADATA {_VECTOR_OPTIONS}"
+)
+
 
 def schema_commands() -> list[str]:
     commands = [f"CREATE VERTEX TYPE {name} IF NOT EXISTS" for name in VERTEX_TYPES]
@@ -201,5 +213,29 @@ def schema_commands() -> list[str]:
         "CREATE INDEX IF NOT EXISTS ON KnowledgeChunk (item_id) NOTUNIQUE",
         "CREATE PROPERTY KnowledgeItem.source_id STRING",
         "CREATE INDEX IF NOT EXISTS ON KnowledgeItem (source_id) NOTUNIQUE",
+        "CREATE PROPERTY KnowledgeChunk.embedding ARRAY_OF_FLOATS",
+        "CREATE PROPERTY KnowledgeChunk.embedding_dimensions INTEGER",
+        "CREATE PROPERTY KnowledgeChunk.embedding_has_norm BOOLEAN",
+        "CREATE PROPERTY KnowledgeChunk.activation_terms LIST OF STRING",
+        "CREATE INDEX IF NOT EXISTS ON KnowledgeChunk "
+        "(project_id, embedding_dimensions, embedding_has_norm) NOTUNIQUE",
+        "CREATE INDEX IF NOT EXISTS ON KnowledgeChunk (project_id, activation_terms BY ITEM) NOTUNIQUE",
+        "CREATE PROPERTY KnowledgeItem.centroid ARRAY_OF_FLOATS",
+        "CREATE PROPERTY KnowledgeItem.centroid_dimensions INTEGER",
+        "CREATE PROPERTY KnowledgeItem.centroid_has_norm BOOLEAN",
+        "CREATE PROPERTY KnowledgeItem.search_terms LIST OF STRING",
+        "CREATE PROPERTY KnowledgeItem.context_windows LIST OF STRING",
+        "CREATE PROPERTY KnowledgeItem.activation_chunk_count INTEGER",
+        "CREATE PROPERTY KnowledgeItem.activation_revision STRING",
+        "CREATE PROPERTY KnowledgeItem.activation_indexed_revision STRING",
+        "CREATE PROPERTY KnowledgeItem.thread_key STRING",
+        "CREATE INDEX IF NOT EXISTS ON KnowledgeItem (project_id, search_terms BY ITEM) NOTUNIQUE",
+        "CREATE INDEX IF NOT EXISTS ON KnowledgeItem (project_id, context_windows BY ITEM) NOTUNIQUE",
+        "CREATE INDEX IF NOT EXISTS ON KnowledgeItem (thread_key) NOTUNIQUE",
+        "CREATE INDEX IF NOT EXISTS ON KnowledgeItem "
+        "(project_id, centroid_dimensions, centroid_has_norm) NOTUNIQUE",
+        "CREATE INDEX IF NOT EXISTS ON KnowledgeItem (centroid) LSM_VECTOR "
+        f"METADATA {_VECTOR_OPTIONS}",
+        CHUNK_VECTOR_INDEX,
     ]
     return commands

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import re
 import sys
 import threading
@@ -10,11 +11,12 @@ from collections.abc import Iterator
 from collections.abc import Set as AbstractSet
 from contextlib import contextmanager, suppress
 from typing import Any
+from uuid import uuid4
 
 from .arcade_client import ArcadeClient
-from .base import GraphEvidence, GraphStore
+from .base import WINDOW_BOOST, GraphEvidence, GraphStore, decode_terms
 from .graph_ranker import _tokens, rank_prepared, rank_records
-from .migrations import schema_commands
+from .migrations import ACTIVATION_VECTOR_DIMENSIONS, CHUNK_VECTOR_INDEX, schema_commands
 from .project_index import (
     PreparedChunks,
     ProjectTooLargeToIndex,
@@ -56,11 +58,73 @@ _PROJECT_EDGE_SOURCES: tuple[tuple[str, str], ...] = (("Project", "id"),) + tupl
     if vertex_type != "Project"
 )
 
+_CHUNK_ACTIVATION_ARRAYS = ("embedding", "activation_terms")
+_EMBEDDING_PROJECTION = "ifnull(original_embedding, embedding) AS embedding"
+
+
+def _index_vector(vector: list[float]) -> list[float]:
+    # Padding both operands preserves cosine. Keep the original width to
+    # exclude vectors from differently sized models, just as the ranker does.
+    if len(vector) > ACTIVATION_VECTOR_DIMENSIONS:
+        raise ValueError(
+            f"ArcadeDB activation supports up to {ACTIVATION_VECTOR_DIMENSIONS} dimensions"
+        )
+    return vector + [0.0] * (ACTIVATION_VECTOR_DIMENSIONS - len(vector))
+
+
+def _read_embedding(value: Any) -> list[float]:
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except ValueError:
+            return []
+    return value if isinstance(value, list) else []
+
+
+def _chunk_activation_fields(chunk: dict[str, Any]) -> dict[str, Any]:
+    fields: dict[str, Any] = {}
+    if "embedding" in chunk:
+        embedding = _read_embedding(chunk["embedding"])
+        fields.update(
+            embedding=_index_vector(embedding) if embedding else None,
+            embedding_dimensions=len(embedding),
+            embedding_has_norm=any(embedding),
+            # Full ranking and evidence keep the provider's unpadded vector.
+            original_embedding=(
+                json.dumps(embedding) if len(embedding) != ACTIVATION_VECTOR_DIMENSIONS else None
+            ),
+        )
+    if "search_terms" in chunk:
+        fields["activation_terms"] = sorted(
+            {term.casefold() for term in decode_terms(chunk["search_terms"])}
+        )
+    return fields
+
+
+def _thread_key(item: dict[str, Any]) -> str | None:
+    if item.get("source_type") not in {"slack", "slack_export"}:
+        return None
+    metadata = item.get("metadata_json") or {}
+    if isinstance(metadata, str):
+        try:
+            metadata = json.loads(metadata)
+        except ValueError:
+            return None
+    if not isinstance(metadata, dict):
+        return None
+    channel = metadata.get("channel_id")
+    root = metadata.get("thread_ts") or metadata.get("timestamp")
+    project = item.get("project_id")
+    return f"{project}:{channel}:{root}" if project and channel and root else None
+
 
 class _WriteBatch:
     def __init__(self) -> None:
         self.statements: list[tuple[str, dict[str, Any]]] = []
         self.edge_keys: set[str] = set()
+        self.activation_items: set[tuple[str, str]] = set()
+        self.committed_items: set[tuple[str, str]] = set()
+        self.revision = uuid4().hex
 
 
 class ArcadeDBGraphStore(GraphStore):
@@ -68,6 +132,7 @@ class ArcadeDBGraphStore(GraphStore):
     # document's chunks and edges commit in a few round trips, small enough that
     # one request stays a few megabytes even with embeddings in every chunk.
     BATCH_SIZE = 200
+    ACTIVATION_BACKFILL_BATCH = 256
 
     def __init__(self, client: ArcadeClient | None = None):
         self.client = client or ArcadeClient()
@@ -100,9 +165,16 @@ class ArcadeDBGraphStore(GraphStore):
             pending, self._local.batch = self._local.batch, None
             if failed:
                 with suppress(Exception):
-                    self._flush(pending)
+                    self._finish_batch(pending)
             else:
-                self._flush(pending)
+                self._finish_batch(pending)
+
+    def _finish_batch(self, pending: _WriteBatch) -> None:
+        self._flush(pending)
+        if pending.committed_items:
+            with self.batch():
+                for project_id, item_id in sorted(pending.committed_items):
+                    self._refresh_activation_item(project_id, item_id, pending.revision)
 
     def _write(self, command: str, params: dict[str, Any], language: str = "sql") -> None:
         pending = getattr(self._local, "batch", None)
@@ -118,6 +190,14 @@ class ArcadeDBGraphStore(GraphStore):
             return
         lines = ["BEGIN;"]
         merged: dict[str, Any] = {}
+        pending.statements.extend(
+            (
+                "UPDATE KnowledgeItem SET activation_revision=:revision WHERE id=:item_id "
+                "AND project_id=:project_id",
+                {"project_id": project_id, "item_id": item_id, "revision": pending.revision},
+            )
+            for project_id, item_id in sorted(pending.activation_items)
+        )
         for index, (command, params) in enumerate(pending.statements):
             prefix = f"s{index}_"
             lines.append(_PARAM.sub(lambda m, p=prefix: f":{p}{m.group(1)}", command).strip())
@@ -127,6 +207,8 @@ class ArcadeDBGraphStore(GraphStore):
         lines.append("COMMIT RETRY 5;")
         pending.statements = []
         self.client.command("\n".join(lines), merged, language="sqlscript")
+        pending.committed_items.update(pending.activation_items)
+        pending.activation_items.clear()
 
     def health(self) -> dict[str, Any]:
         status = self.client.health()
@@ -142,15 +224,26 @@ class ArcadeDBGraphStore(GraphStore):
         self.client.ensure_database()
         for command in schema_commands():
             try:
+                if command == CHUNK_VECTOR_INDEX and self.client.query(
+                    "SELECT id FROM KnowledgeChunk WHERE embedding_dimensions IS NULL "
+                    "AND embedding IS NOT NULL LIMIT 1"
+                ):
+                    # The worker converts legacy JSON vectors in bounded pages
+                    # before building the fixed-width index on this property.
+                    continue
                 self.client.command(command)
             except Exception as exc:
                 message = str(exc).lower()
                 if "already exists" not in message and "already defined" not in message:
                     raise
 
-    def _upsert(self, vertex_type: str, payload: dict[str, Any]) -> None:
+    def _upsert(
+        self, vertex_type: str, payload: dict[str, Any], *, arrays: tuple[str, ...] = ()
+    ) -> None:
         safe = {
-            key: json.dumps(value) if isinstance(value, dict | list) else value
+            key: (
+                json.dumps(value) if isinstance(value, dict | list) and key not in arrays else value
+            )
             for key, value in payload.items()
             if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key)
         }
@@ -165,7 +258,12 @@ class ArcadeDBGraphStore(GraphStore):
     def upsert_node(self, node_type: str, payload: dict[str, Any]) -> None:
         if node_type not in VERTEX_TYPES:
             raise ValueError(f"Unsupported graph node type: {node_type}")
-        self._upsert(node_type, payload)
+        if node_type == "KnowledgeChunk":
+            self.upsert_chunk(payload)
+        elif node_type == "KnowledgeItem":
+            self.upsert_knowledge_item(payload)
+        else:
+            self._upsert(node_type, payload)
 
     def upsert_project(self, project: dict[str, Any]) -> None:
         self._upsert("Project", project)
@@ -320,10 +418,27 @@ class ArcadeDBGraphStore(GraphStore):
         return deleted
 
     def upsert_knowledge_item(self, item: dict[str, Any]) -> None:
+        if "source_type" in item and "metadata_json" in item:
+            item = {**item, "thread_key": _thread_key(item)}
         self._upsert("KnowledgeItem", item)
 
     def upsert_chunk(self, chunk: dict[str, Any]) -> None:
-        self._upsert("KnowledgeChunk", chunk)
+        fields = _chunk_activation_fields(chunk)
+        project_id = chunk.get("project_id")
+        item_id = chunk.get("item_id")
+        if project_id and item_id is None and (fields or "context_window" in chunk):
+            # Stale-chunk upgrades and sanitization send partial upserts.
+            current = self.client.query(
+                "SELECT item_id FROM KnowledgeChunk WHERE id=:id AND project_id=:project_id",
+                {"id": chunk["id"], "project_id": project_id},
+            )
+            item_id = current[0].get("item_id") if current else None
+        if project_id and item_id:
+            with self.batch():
+                self._local.batch.activation_items.add((project_id, item_id))
+                self._upsert("KnowledgeChunk", {**chunk, **fields}, arrays=_CHUNK_ACTIVATION_ARRAYS)
+        else:
+            self._upsert("KnowledgeChunk", {**chunk, **fields}, arrays=_CHUNK_ACTIVATION_ARRAYS)
 
     def upsert_runbook(self, runbook: dict[str, Any]) -> None:
         self._upsert("Runbook", runbook)
@@ -355,8 +470,8 @@ class ArcadeDBGraphStore(GraphStore):
     CHUNK_PAGE = 2000
     CHUNK_FIELDS = (
         "id,text,source_type,source_title,source_url,service_names,metadata_json,"
-        "search_terms,embedding,embedding_model,embedding_version,content_hash,"
-        "context_window,domain,subdomain"
+        f"search_terms,{_EMBEDDING_PROJECTION},"
+        "embedding_model,embedding_version,content_hash,context_window,domain,subdomain,item_id"
     )
 
     def _load_chunks(self, project_id: str) -> list[dict[str, Any]]:
@@ -402,6 +517,234 @@ class ArcadeDBGraphStore(GraphStore):
         rerank: bool = True,
     ) -> list[GraphEvidence]:
         return rank_prepared(self._prepared(project_id), query, service_name, limit, rerank=rerank)
+
+    def _activation_count(self, node_type: str, where: str, params: dict[str, Any]) -> int:
+        rows = self.client.query(
+            f"SELECT count(*) AS n FROM {node_type} WHERE project_id=:project_id{where}", params
+        )
+        return int(rows[0].get("n") or 0) if rows else 0
+
+    def _vector_neighbours(
+        self, node_type: str, field: str, dimensions: str, projection: str, params: dict[str, Any]
+    ) -> list[dict[str, Any]]:
+        scope = f"project_id=:project_id AND {dimensions}=:dimensions AND {field}_has_norm=true"
+        # Pass the project RID allowlist into the index itself. A WHERE after a
+        # global top-K would starve small projects and could lose every match.
+        return self.client.query(
+            f"SELECT {projection} FROM (SELECT expand(vectorNeighbors('{node_type}[{field}]', "
+            f":query_vector, :limit, {{filter: (SELECT @rid FROM {node_type} WHERE {scope}).@rid}}))) "
+            f"WHERE {scope} ORDER BY distance LIMIT :limit",
+            params,
+        )
+
+    def activate_sources(
+        self,
+        project_id: str,
+        query_embedding: list[float],
+        terms: list[str],
+        *,
+        windows: list[str] | None = None,
+        limit: int = 30,
+        vector_weight: float = 1.0,
+    ) -> list[tuple[str, float]]:
+        if limit <= 0:
+            return []
+        params: dict[str, Any] = {"project_id": project_id, "limit": limit}
+        ready = " AND activation_chunk_count>0"
+        terms = list(dict.fromkeys(term.casefold() for term in terms))
+        contributions = ["0.0"]
+        matches = []
+        if terms:
+            total = max(1, self._activation_count("KnowledgeItem", ready, params))
+            weights = []
+            for term in terms:
+                count = self._activation_count(
+                    "KnowledgeItem",
+                    ready + " AND search_terms CONTAINS :term",
+                    {**params, "term": term},
+                )
+                weights.append(math.log(1 + total / (1 + count)))
+            possible = sum(weights)
+            for index, (term, weight) in enumerate(zip(terms, weights, strict=True)):
+                params[f"term{index}"] = term
+                params[f"weight{index}"] = weight / possible
+                contributions.append(
+                    f"(CASE WHEN search_terms CONTAINS :term{index} THEN :weight{index} ELSE 0.0 END)"
+                )
+            params["terms"] = terms
+            matches.append("search_terms CONTAINSANY :terms")
+        if windows:
+            params.update(windows=windows, window_boost=WINDOW_BOOST)
+            matches.append("context_windows CONTAINSANY :windows")
+            contributions.append(
+                "(CASE WHEN context_windows CONTAINSANY :windows THEN :window_boost ELSE 0.0 END)"
+            )
+        candidates = ""
+        if vector_weight and any(query_embedding):
+            vector = _index_vector(query_embedding)
+            params.update(
+                dimensions=len(query_embedding), query_vector=vector, vector_weight=vector_weight
+            )
+            neighbours = self._vector_neighbours(
+                "KnowledgeItem",
+                "centroid",
+                "centroid_dimensions",
+                "id",
+                {
+                    **params,
+                    "query_vector": vector if vector_weight > 0 else [-value for value in vector],
+                },
+            )
+            params["vector_ids"] = [row["id"] for row in neighbours]
+            contributions.append(
+                "(CASE WHEN centroid_dimensions=:dimensions AND centroid_has_norm=true THEN :vector_weight * "
+                "vectorCosineSimilarity(:query_vector, centroid) ELSE 0.0 END)"
+            )
+            # Score every term/window match, even if it missed the vector top-K.
+            # Sources without a comparable vector have cosine zero and may
+            # also outrank negative vector matches.
+            matches.extend(
+                (
+                    "id IN :vector_ids",
+                    "centroid_dimensions IS NULL",
+                    "centroid_dimensions<>:dimensions",
+                    "centroid_has_norm=false",
+                )
+            )
+            candidates = " AND (" + " OR ".join(matches) + ")"
+        score = " + ".join(contributions)
+        rows = self.client.query(
+            f"SELECT id, ({score}).asDouble() AS score FROM KnowledgeItem WHERE project_id=:project_id"
+            f"{ready}{candidates} ORDER BY score DESC LIMIT :limit",
+            params,
+        )
+        return [(str(row["id"]), float(row["score"])) for row in rows]
+
+    def neighbour_items(
+        self, project_id: str, item_ids: list[str], *, limit: int = 10
+    ) -> list[str]:
+        if not item_ids or limit <= 0:
+            return []
+        params = {"project_id": project_id, "item_ids": item_ids}
+        start = "MATCH {type:KnowledgeItem,where:(id IN :item_ids AND project_id=:project_id)}"
+        scoped = "{where:(project_id=:project_id)}"
+        end = (
+            "{as:item,where:(project_id=:project_id AND id NOT IN :excluded)} "
+            "RETURN DISTINCT item.id AS id LIMIT :limit"
+        )
+        shared = (
+            "'FILE_IMPORTS_MODULE','FILE_MENTIONS_SERVICE','SERVICE_DEFINED_IN_FILE',"
+            "'ISSUE_MENTIONS_SERVICE','SLACK_MESSAGE_MENTIONS_SERVICE'"
+        )
+        edge_queries = (
+            f"{start}.out('KNOWLEDGE_ITEM_DERIVED_FROM'){scoped}"
+            ".both('FILE_IMPORTS_FILE','PR_TOUCHES_FILE','PR_REFERENCES_ISSUE',"
+            f"'ISSUE_REFERENCES_FILE','SLACK_MESSAGE_REFERENCES_FILE'){scoped}"
+            f".in('KNOWLEDGE_ITEM_DERIVED_FROM'){end}",
+            f"{start}.out('KNOWLEDGE_ITEM_DERIVED_FROM'){scoped}"
+            f".both({shared}){scoped}.both({shared}){scoped}.in('KNOWLEDGE_ITEM_DERIVED_FROM'){end}",
+            f"{start}.in('CHUNK_DERIVED_FROM'){scoped}.out('CHUNK_REFERENCES_SERVICE'){scoped}"
+            f".in('CHUNK_REFERENCES_SERVICE'){scoped}.out('CHUNK_DERIVED_FROM'){end}",
+            f"{start}.in('CHUNK_DERIVED_FROM'){scoped}.out('CHUNK_REFERENCES_SERVICE'){scoped}"
+            f".both('SERVICE_DEPENDS_ON_SERVICE','SERVICE_AFFECTS_SERVICE'){scoped}"
+            f".in('CHUNK_REFERENCES_SERVICE'){scoped}.out('CHUNK_DERIVED_FROM'){end}",
+        )
+        # Slack stores a reply's parent timestamp in the item's metadata. The
+        # indexed thread key connects replies and their root within a channel.
+        thread_query = (
+            "SELECT id FROM KnowledgeItem WHERE project_id=:project_id AND id NOT IN :excluded "
+            "AND thread_key IN (SELECT thread_key FROM KnowledgeItem WHERE id IN :item_ids "
+            "AND project_id=:project_id AND thread_key IS NOT NULL) LIMIT :limit"
+        )
+        found: list[str] = []
+        for query in (edge_queries[0], thread_query, *edge_queries[1:]):
+            rows = self.client.query(
+                query, {**params, "excluded": item_ids + found, "limit": limit - len(found)}
+            )
+            found.extend(str(row["id"]) for row in rows)
+            if len(found) >= limit:
+                break
+        return found
+
+    @staticmethod
+    def _activation_chunks(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        return [
+            (
+                {**record, "embedding": _read_embedding(record["embedding"])}
+                if isinstance(record.get("embedding"), str)
+                else record
+            )
+            for record in records
+        ]
+
+    def chunks_for_items(self, project_id: str, item_ids: list[str]) -> list[dict[str, Any]]:
+        if not item_ids:
+            return []
+        records: list[dict[str, Any]] = []
+        while True:
+            page = self.client.query(
+                f"SELECT {self.CHUNK_FIELDS} FROM KnowledgeChunk WHERE item_id IN :item_ids "
+                "AND project_id=:project_id ORDER BY id SKIP :skip LIMIT :limit",
+                {
+                    "project_id": project_id,
+                    "item_ids": item_ids,
+                    "skip": len(records),
+                    "limit": self.CHUNK_PAGE,
+                },
+            )
+            records.extend(self._activation_chunks(page))
+            if len(page) < self.CHUNK_PAGE:
+                return records
+
+    def nearest_chunks(
+        self, project_id: str, query_embedding: list[float], *, limit: int = 50
+    ) -> list[dict[str, Any]]:
+        if limit <= 0:
+            return []
+        params: dict[str, Any] = {"project_id": project_id, "limit": limit}
+        select = f"SELECT {self.CHUNK_FIELDS} FROM KnowledgeChunk WHERE project_id=:project_id"
+        if not any(query_embedding):
+            return self._activation_chunks(self.client.query(select + " LIMIT :limit", params))
+        params.update(dimensions=len(query_embedding), query_vector=_index_vector(query_embedding))
+        rows = self._vector_neighbours(
+            "KnowledgeChunk",
+            "embedding",
+            "embedding_dimensions",
+            "distance," + self.CHUNK_FIELDS,
+            params,
+        )
+        if len(rows) < limit or rows[-1]["distance"] > 1:
+            zeros = self.client.query(
+                select + " AND (embedding_dimensions IS NULL OR embedding_dimensions<>:dimensions "
+                "OR embedding_has_norm=false) LIMIT :limit",
+                params,
+            )
+            rows = [*rows, *({**row, "distance": 1.0} for row in zeros)]
+            rows.sort(key=lambda row: row["distance"])
+        return self._activation_chunks(
+            [
+                {key: value for key, value in row.items() if key != "distance"}
+                for row in rows[:limit]
+            ]
+        )
+
+    def term_statistics(self, project_id: str, terms: list[str]) -> tuple[int, dict[str, int]]:
+        params = {"project_id": project_id}
+        total = self._activation_count("KnowledgeChunk", "", params)
+        counts = {
+            term: self._activation_count(
+                "KnowledgeChunk",
+                " AND (activation_terms CONTAINS :term OR (activation_terms IS NULL AND "
+                "search_terms.toLowerCase() MATCHES :legacy_term))",
+                {
+                    **params,
+                    "term": term,
+                    "legacy_term": rf".*(?:\[|,)\s*{re.escape(json.dumps(term))}\s*(?:,|\]).*",
+                },
+            )
+            for term in dict.fromkeys(term.casefold() for term in terms)
+        }
+        return total, counts
 
     def warm_indexes(self) -> int:
         """Prepare every project's index ahead of the first question; largest last
@@ -636,6 +979,118 @@ class ArcadeDBGraphStore(GraphStore):
         )
         return [dict(record) for record in records]
 
+    def _activation_pages(
+        self, node_type: str, fields: str, pending: str
+    ) -> Iterator[list[dict[str, Any]]]:
+        cursor = ""
+        while True:
+            page = self.client.query(
+                f"SELECT id,project_id,{fields} FROM {node_type} WHERE id>:cursor AND {pending} "
+                "ORDER BY id LIMIT :limit",
+                {"cursor": cursor, "limit": self.ACTIVATION_BACKFILL_BATCH},
+            )
+            if not page:
+                return
+            yield page
+            if len(page) < self.ACTIVATION_BACKFILL_BATCH:
+                return
+            cursor = page[-1]["id"]
+
+    def _refresh_activation_item(self, project_id: str, item_id: str, revision: str | None) -> None:
+        """Summarize one indexed source in pages, with a revision check at writeback."""
+        params = {"project_id": project_id, "item_id": item_id}
+        terms: set[str] = set()
+        windows: set[str] = set()
+        total = vector_count = 0
+        summed: list[float] = []
+        while True:
+            page = self.client.query(
+                f"SELECT {_EMBEDDING_PROJECTION}, search_terms, context_window "
+                "FROM KnowledgeChunk WHERE item_id=:item_id AND project_id=:project_id "
+                "ORDER BY @rid SKIP :offset LIMIT :limit",
+                {**params, "offset": total, "limit": self.ACTIVATION_BACKFILL_BATCH},
+            )
+            total += len(page)
+            for chunk in page:
+                terms.update(term.casefold() for term in decode_terms(chunk.get("search_terms")))
+                if window := chunk.get("context_window"):
+                    windows.add(window)
+                embedding = _read_embedding(chunk.get("embedding"))
+                if not summed:
+                    summed = [0.0] * len(embedding)
+                if embedding and len(embedding) == len(summed):
+                    summed = [left + right for left, right in zip(summed, embedding, strict=True)]
+                    vector_count += 1
+            if len(page) < self.ACTIVATION_BACKFILL_BATCH:
+                break
+
+        centroid = [value / vector_count for value in summed] if vector_count else []
+        # The chunk transaction dirties the item. A slower refresh must never
+        # overwrite a summary from a newer writer. Failed refreshes stay dirty
+        # and are retried by the startup backfill.
+        expected = "activation_revision=:revision" if revision else "activation_revision IS NULL"
+        self._write(
+            "UPDATE KnowledgeItem SET centroid=:centroid, centroid_dimensions=:dimensions, "
+            "centroid_has_norm=:has_norm, search_terms=:terms, context_windows=:windows, "
+            "activation_chunk_count=:n, activation_indexed_revision=:revision "
+            f"WHERE id=:item_id AND project_id=:project_id AND {expected}",
+            {
+                **params,
+                "centroid": _index_vector(centroid) if centroid else None,
+                "dimensions": len(centroid),
+                "has_norm": any(centroid),
+                "terms": sorted(terms),
+                "windows": sorted(windows),
+                "n": total,
+                "revision": revision,
+            },
+        )
+
+    def backfill_activation(self) -> int:
+        """Upgrade legacy vector storage and materialize missing source features."""
+        for page in self._activation_pages(
+            "KnowledgeChunk", "embedding,search_terms", "embedding_dimensions IS NULL"
+        ):
+            with self.batch():
+                for chunk in page:
+                    fields = _chunk_activation_fields(
+                        {
+                            "embedding": chunk.get("embedding"),
+                            "search_terms": chunk.get("search_terms"),
+                        }
+                    )
+                    self._write(
+                        "UPDATE KnowledgeChunk SET embedding=:embedding, "
+                        "original_embedding=:original_embedding, embedding_dimensions=:embedding_dimensions, "
+                        "embedding_has_norm=:embedding_has_norm, activation_terms=:activation_terms "
+                        "WHERE id=:id AND project_id=:project_id AND embedding_dimensions IS NULL",
+                        {**fields, "id": chunk["id"], "project_id": chunk["project_id"]},
+                    )
+        self.client.command(CHUNK_VECTOR_INDEX)
+
+        upgraded = 0
+        for page in self._activation_pages(
+            "KnowledgeItem",
+            "source_type,metadata_json,activation_revision",
+            "(activation_chunk_count IS NULL OR (activation_revision IS NOT NULL AND "
+            "(activation_indexed_revision IS NULL OR activation_indexed_revision<>activation_revision)))",
+        ):
+            with self.batch():
+                for item in page:
+                    params = {"item_id": item["id"], "project_id": item["project_id"]}
+                    thread_key = _thread_key(item)
+                    if thread_key:
+                        self._write(
+                            "UPDATE KnowledgeItem SET thread_key=:thread_key WHERE id=:item_id "
+                            "AND project_id=:project_id AND thread_key IS NULL",
+                            {**params, "thread_key": thread_key},
+                        )
+                    self._refresh_activation_item(
+                        item["project_id"], item["id"], item.get("activation_revision")
+                    )
+            upgraded += len(page)
+        return upgraded
+
     def list_nodes(
         self,
         project_id: str,
@@ -656,12 +1111,19 @@ class ArcadeDBGraphStore(GraphStore):
                     {"project_id": project_id, "limit": limit},
                 )
             else:
+                fields = (
+                    f"*, {_EMBEDDING_PROJECTION}, null AS original_embedding "
+                    if vertex_type == "KnowledgeChunk"
+                    else ""
+                )
                 records = self.client.query(
-                    f"SELECT FROM {vertex_type} WHERE project_id=:project_id LIMIT :limit",
+                    f"SELECT {fields}FROM {vertex_type} WHERE project_id=:project_id LIMIT :limit",
                     {"project_id": project_id, "limit": limit},
                 )
             for record in records:
                 record = dict(record)
+                if vertex_type == "KnowledgeChunk":
+                    record.pop("original_embedding", None)
                 record["node_type"] = vertex_type
                 output.append(record)
                 if len(output) >= limit:
