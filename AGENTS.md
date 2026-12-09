@@ -1,0 +1,49 @@
+# Working on MemoryWorks as an agent
+
+Codex (local and cloud), opencode and other coding agents read this file.
+Claude reviews and merges everyone's work into `main`.
+
+## Shared context goes through MemoryWorks
+
+MemoryWorks is this product and the team's shared memory. It is reached via
+the MCP server `https://mcp.memoryworks.app/mcp`. In Claude Code and Codex the
+server is named `memoryworks`. In this repo's opencode config it is named
+`sentry`, so its tools appear as `sentry_*`.
+
+The memoryworks repo's project id is `prj_f11ab0522b5345daafb6`.
+
+1. **Find your task.** Call `orgmemory_list_work(project_id=prj_f11ab0522b5345daafb6, limit=10)`.
+   Your task's objective starts with your tag: `[GPT]`, `[SubQ]` or `[Claude]`.
+   Its brief is step 2's artifact `content`.
+   Do not call `orgmemory_get_work`: its packet is over 100 KB.
+2. **Get a briefing before you change code.** Call
+   `get_orgmemory_briefing(task=<your objective>, project_id=prj_f11ab0522b5345daafb6)`
+   and keep its `briefing_id`. The briefing is advice, not permission.
+   Constraints from the user (below) always win.
+3. **Report when you finish or get blocked.** Call
+   `record_orgmemory_outcome(briefing_id, action=<64 chars max>,
+   outcome=succeeded|partial|failed, target=<PR URL or "working tree">,
+   reason=<what changed, files, tests run and their result, open questions>)`.
+4. **When MemoryWorks is unreachable** (Codex Cloud has no MCP), put the same report
+   in your PR description under `## MemoryWorks outcome`. Claude records it.
+
+## User constraints (always apply)
+
+- Don't start MemoryWorks on the user's laptop. No `uvicorn`, `next dev`, Docker or full
+  test suites. Run ruff, black and only the test files you touch. GitHub Actions CI
+  runs the full suite.
+- At most two branches: `main` and one for GPT.
+  - GPT works on its own branch and opens one PR.
+  - Local agents (opencode/SubQ) edit the working tree on `main` and never commit,
+    push or create branches. Claude reviews and commits their changes.
+- Only edit the files your task says you own. Other agents are editing the rest.
+- Never touch `deploy/`, compose files, `.env*` or secrets. Never deploy.
+- Never put credentials in code, logs, PRs or MemoryWorks.
+
+## Design references
+
+- `docs/ARCHITECTURE.md` "HCAG activation": a question loads only the sources it
+  activates (window → source → chunk), never the whole project.
+- `docs/SCALING.md`: staged scaling plan.
+- Measure retrieval changes with `backend/evals/briefing_eval.py`.
+  Baseline on 2026-12-08: recall 92%, MRR 0.86.
