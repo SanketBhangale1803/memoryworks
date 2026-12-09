@@ -48,7 +48,7 @@ The memoryworks repo's project id is `prj_f11ab0522b5345daafb6`.
   test suites. Run ruff, black and only the test files you touch. GitHub Actions CI
   runs the full suite.
 - At most two branches: `main` and one for GPT.
-  - GPT works on its own branch and opens one PR.
+  - GPT always reuses the branch `codex/hcag-arcadedb-activation` (reset to `origin/main` before new work) and opens one PR from it. Never create another branch.
   - Local agents (opencode, currently DeepSeek V4.1 Flash) edit the working tree on `main` and never commit,
     push or create branches. Claude reviews and commits their changes.
 - Only edit the files your task says you own. Other agents are editing the rest.
