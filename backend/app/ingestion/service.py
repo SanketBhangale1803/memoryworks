@@ -3,11 +3,12 @@ from __future__ import annotations
 import contextlib
 import json
 import re
+import time
 from pathlib import Path
 from typing import Any
 
 from app.audit import AuditService
-from app.core.database import connect, new_id, row, utcnow
+from app.core.database import connect, new_id, row, rows, utcnow
 from app.governance import ScopeService
 from app.graph.base import GraphStore
 from app.hcag_adapter import HCAGAdapter
@@ -15,6 +16,8 @@ from app.hcag_adapter.memory_dynamics import reinforce_memory
 from app.memory.brain import CompanyBrainService
 from app.memory.company import CompanyMemoryService
 
+from .admission import Decision, admit
+from .documents import UnsupportedDocumentError
 from .extractors import chunk_document, extract_services, extract_signals
 from .safety import sanitize_for_index, sanitize_metadata
 
@@ -59,6 +62,7 @@ class IngestionService:
         self.memory = CompanyMemoryService(graph)
         self.brain = CompanyBrainService(graph)
         self.scopes = ScopeService()
+        self._quota_counts: dict[str, tuple[float, int]] = {}
 
     def create_project(
         self,
@@ -142,8 +146,21 @@ class IngestionService:
         source_id: str | None = None,
         metadata: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        metadata = sanitize_metadata(dict(metadata or {}))
         source_type = source_type.casefold().strip()
+        admission = self.admission(project_id, source_type, title, content)
+        if admission.action == "reject":
+            raise UnsupportedDocumentError(admission.reason)
+        counted_at, total = self._quota_counts.get(project_id, (0.0, 0))
+        self._quota_counts[project_id] = (counted_at, total + admission.max_chunks)
+        content = admission.content
+        metadata = sanitize_metadata(dict(metadata or {}))
+        if admission.partially_indexed:
+            metadata["partially_indexed"] = True
+            metadata["admission"] = {
+                "action": admission.action,
+                "reason": admission.reason,
+                "max_chunks": admission.max_chunks,
+            }
         self._validate_source_provenance(
             project_id, source_type, source_url, source_id or "", metadata
         )
@@ -401,6 +418,50 @@ class IngestionService:
             "unchanged": not revision_created,
             "artifact": artifact,
         }
+
+    # The workspace total is a soft quota: counted at most once per
+    # QUOTA_RECOUNT_SECONDS per project and advanced by what this process
+    # admits, so a 400-file import costs a few count queries, not one per file.
+    QUOTA_RECOUNT_SECONDS = 300.0
+
+    def admission(self, project_id: str, source_type: str, title: str, content: str) -> Decision:
+        """The admission gate's decision for one source, before anything is written.
+
+        Callers that replace a stored version ask first, so a rejected update
+        keeps the old version instead of deleting it and failing.
+        """
+        decision = admit(
+            source_type.casefold().strip(),
+            title,
+            content,
+            existing_chunks_in_workspace=self._workspace_chunk_count(project_id),
+        )
+        return decision
+
+    def _workspace_chunk_count(self, project_id: str) -> int:
+        """Chunks stored by every project in this project's workspaces (cached)."""
+        cached = self._quota_counts.get(project_id)
+        if cached and time.monotonic() - cached[0] < self.QUOTA_RECOUNT_SECONDS:
+            return cached[1]
+        workspace_ids = {
+            str(item["workspace_id"])
+            for item in rows(
+                "SELECT workspace_id FROM workspace_projects WHERE project_id=?",
+                (project_id,),
+            )
+        }
+        project_ids = {project_id}
+        for workspace_id in workspace_ids:
+            project_ids.update(
+                str(item["project_id"])
+                for item in rows(
+                    "SELECT project_id FROM workspace_projects WHERE workspace_id=?",
+                    (workspace_id,),
+                )
+            )
+        total = sum(self.graph.count_nodes(project, "KnowledgeChunk") for project in project_ids)
+        self._quota_counts[project_id] = (time.monotonic(), total)
+        return total
 
     @staticmethod
     def _repository_slug(value: str) -> str:

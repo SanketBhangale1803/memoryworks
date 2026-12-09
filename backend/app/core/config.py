@@ -81,6 +81,11 @@ class Settings(BaseSettings):
     # 48,084 chunks one repository needed ~1.4 GB and ran the API out of
     # memory. Answers skip it and say so until retrieval runs in the database.
     graph_index_max_project_chunks: int = 25_000
+    # Admission gate (docs/ARCHITECTURE.md): one source is capped at this many
+    # chunks; beyond it only the heading outline and opening are indexed. The
+    # workspace quota bounds every source together; 0 means unlimited.
+    max_chunks_per_source: int = 2_000
+    workspace_chunk_quota: int = 200_000
     # HCAG activation (docs/ARCHITECTURE.md): "off" loads the whole project as
     # today; "shadow" also runs activation and logs the overlap; "on" serves it.
     hcag_activation: str = "off"

@@ -556,6 +556,15 @@ class ArcadeDBGraphStore(GraphStore):
                 for chunk_id in chunk_ids
             ]
 
+    def count_nodes(self, project_id: str, node_type: str) -> int:
+        if node_type not in PROJECT_SCOPED_VERTEX_TYPES:
+            return super().count_nodes(project_id, node_type)
+        records = self.client.query(
+            f"SELECT count(*) AS count FROM {node_type} WHERE project_id=:project_id",
+            {"project_id": project_id},
+        )
+        return int((records[0] if records else {}).get("count") or 0)
+
     def node_counts(self, project_id: str | None = None) -> dict[str, int]:
         counts: dict[str, int] = {}
         for vertex_type in VERTEX_TYPES:

@@ -79,6 +79,16 @@ class MemoryWorksSyncApplier:
         )
         if existing and existing["content"] == sanitized:
             return {"status": "unchanged", "source_id": record.id}
+        # Decided before the stored version is deleted, so a rejected update
+        # keeps what was there instead of leaving nothing.
+        decision = self.ingestion.admission(
+            project_id,
+            record_source_type(str(context["provider"]), record),
+            record.title,
+            sanitized,
+        )
+        if decision.action == "reject":
+            return {"status": "rejected", "source_id": record.id, "reason": decision.reason}
         if existing:
             self.memory.retire_source_memories(project_id, record.id)
             self.graph.delete_source_knowledge(project_id, record.id, str(existing["source_type"]))

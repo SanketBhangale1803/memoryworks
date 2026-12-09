@@ -260,6 +260,10 @@ class GraphStore(ABC):
         self, project_id: str, chunk_ids: list[str]
     ) -> list[dict[str, Any]]: ...
 
+    def count_nodes(self, project_id: str, node_type: str) -> int:
+        """One type's count for one project (ArcadeDB: a single count query)."""
+        return int(self.node_counts(project_id).get(node_type, 0))
+
     @abstractmethod
     def node_counts(self, project_id: str | None = None) -> dict[str, int]: ...
 

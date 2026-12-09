@@ -170,6 +170,12 @@ class RepositoryIngestor:
             ):
                 unchanged_sources.add(source_id)
                 return None, sanitized
+            # Decided before the previous version is deleted: a rejected file
+            # keeps what was indexed and is reported, and the import goes on.
+            decision = self.ingestion.admission(project_id, source_type, title, sanitized)
+            if decision.action == "reject":
+                warnings.append(f"Skipped {title}: {decision.reason}")
+                return None, sanitized
             if previous:
                 self.graph.delete_source_knowledge(project_id, source_id, source_type)
                 with connect() as conn:
