@@ -49,7 +49,7 @@ Then run `/mcp` in Claude Code and choose **Authenticate**; a browser window ope
 
 A connector that was authorized with `read` only must be reconnected to get `write`.
 
-List tools (`orgmemory_search_memories`, `orgmemory_list_*`, `runbook_list_*`) return one object, `{"items": [...], "count": n}`. Several MCP clients read only the first content block of a result, and a bare list arrives as one block per element. `orgmemory_list_work` items are summaries (`id`, `objective`, `status`, timestamps, `brief`); `orgmemory_get_work` returns the full packet.
+List tools (`orgmemory_search_memories`, `orgmemory_list_*`, `runbook_list_*`) return one object, `{"items": [...], "count": n}`. Several MCP clients read only the first content block of a result, and a bare list arrives as one block per element. `orgmemory_list_work` items are summaries (`id`, `objective`, `status`, timestamps, `brief`). `orgmemory_get_work` returns a compact packet by default: each citation keeps its title, path, short snippet, and score; up to 15 memory statements are included; and the 10 most recent events are returned with the total `event_count`. Pass `detail="full"` to `orgmemory_get_work` for the complete packet with full chunk text, every memory, the retrieval trace, and all events.
 
 Imports from agents (MCP OAuth) and workspace API keys never become company memory on their own: they return `status: pending_approval` and wait on the **Approvals** page until a workspace owner or admin approves or declines them. Only then does the import run; poll the job to follow it.
 

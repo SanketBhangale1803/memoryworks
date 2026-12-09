@@ -1,7 +1,10 @@
+import json
+
 import pytest
 
 from app.audit import AuditService
 from app.core.config import settings
+from app.core.database import connect, new_id, utcnow
 from app.hcag_adapter import HCAGAdapter
 from app.ingestion import IngestionService
 from app.memory import CompanyBrainService
@@ -276,3 +279,223 @@ def test_memory_work_abstains_when_company_memory_is_insufficient(graph):
     assert result["artifact_id"] == ""
     assert result["context"]["evidence"] == []
     assert result["steps"][0]["status"] == "blocked"
+
+
+def test_compact_work_packet_fits_16_kb_and_keeps_every_citation(graph):
+    _, work_id, evidence, _ = _large_work(graph)
+    work = MemoryWorkService(retrieval=None, brain=None)
+
+    packet = work.get(work_id)
+    encoded = json.dumps(packet, separators=(",", ":"), default=str).encode()
+
+    assert len(encoded) <= 16 * 1024
+    citations = packet["context"]["evidence"]
+    assert len(citations) == len(evidence)
+    for citation, source in zip(citations, evidence, strict=True):
+        assert citation["source_title"] == source["source_title"]
+        assert citation["source_url"] == source["source_url"]
+        assert citation["source_id"] == source["source_id"]
+        assert len(citation["snippet"]) <= 400
+        assert citation["score"] == pytest.approx(source["relevance"])
+        assert "exact_chunk" not in citation
+
+    units = packet["context"]["memory_units"]
+    assert len(units) == 15
+    assert all(len(unit["content"]) <= 300 for unit in units)
+    assert "retrieval_trace" not in packet["context"]
+    assert packet["event_count"] == 12
+    assert len(packet["events"]) == 10
+    assert packet["agent_packet"]["context_ref"] == "#/context"
+    assert "context" not in packet["agent_packet"]
+    assert packet["agent_packet"]["constraints"]
+
+
+def test_full_work_packet_keeps_the_original_fields(graph):
+    _, work_id, evidence, trace = _large_work(graph)
+    work = MemoryWorkService(retrieval=None, brain=None)
+
+    packet = work.get(work_id, detail="full")
+
+    assert len(packet["context"]["evidence"]) == len(evidence)
+    assert packet["context"]["evidence"][0]["exact_chunk"] == evidence[0]["exact_chunk"]
+    assert packet["context"]["retrieval_trace"] == trace
+    assert len(packet["context"]["memory_units"]) == 40
+    assert len(packet["events"]) == 12
+    assert packet["agent_packet"]["context"] == packet["context"]
+    full_size = len(json.dumps(packet, separators=(",", ":"), default=str).encode())
+    compact_size = len(json.dumps(work.get(work_id), separators=(",", ":"), default=str).encode())
+    assert compact_size < full_size
+    assert full_size > 16 * 1024
+
+
+def _large_work(graph):
+    """Seed a large completed work packet and return its sources for comparison."""
+    project_id = new_id("prj")
+    work_id = new_id("work")
+    now = utcnow()
+    evidence = [
+        {
+            "chunk_id": f"chunk_{index:02d}",
+            "source_type": "repo_file",
+            "source_title": f"backend/app/services/payments/worker_{index:02d}.py",
+            "source_url": (
+                "https://github.com/acme/payments/blob/main/backend/app/services/"
+                f"payments/worker_{index:02d}.py#L120-L240"
+            ),
+            "source_id": f"file:{project_id}:backend/app/services/payments/worker_{index:02d}.py",
+            "snippet": (
+                "The payments worker retries failed reservations three times with jitter. " * 8
+            )[:420],
+            "exact_chunk": (
+                "The payments worker retries failed reservations three times with jitter. " * 40
+            )[:1900],
+            "relevance": 0.81,
+            "confidence": 0.81,
+        }
+        for index in range(20)
+    ]
+    memory_units = [
+        {
+            "id": f"mem_{index:032d}",
+            "project_id": project_id,
+            "type": "decision",
+            "subject": f"payments worker {index}",
+            "content": (
+                f"Decision {index}: the payments worker retries failed reservations three "
+                "times with jitter, and the Platform team owns the retry budget for every "
+                "consumer in the fleet."
+            ),
+            "source_ids": [evidence[index % len(evidence)]["source_id"]],
+            "confidence": 0.88,
+        }
+        for index in range(40)
+    ]
+    trace = {
+        "query": "Prepare a release readiness brief for the payments worker",
+        "route": {"domain": "payments", "subdomain": "release", "confidence": 0.9},
+        "steps": [
+            {
+                "lane": f"lane_{index}",
+                "candidates": index * 3,
+                "kept": index,
+                "reason": "selected source-backed evidence for the requested outcome " * 8,
+            }
+            for index in range(10)
+        ],
+    }
+    context = {
+        "action_only": False,
+        "context_envelope_id": new_id("ctx"),
+        "answer": ("The payments worker retries failed reservations three times. " * 12)[:1600],
+        "answer_sufficient": True,
+        "confidence": 0.81,
+        "trust_score": {"score": 0.81, "level": "source_backed"},
+        "evidence": evidence,
+        "memory_units": memory_units,
+        "related_entities": [f"payments-worker-{index}" for index in range(20)],
+        "updates": [
+            {
+                "from_id": f"mem_{index:032d}",
+                "to_id": f"mem_{index + 1:032d}",
+                "relationship": "UPDATES",
+                "reason": "The newer decision narrows the retry budget for the fleet. " * 3,
+            }
+            for index in range(20)
+        ],
+        "conflicts": [
+            {
+                "from_id": f"mem_{index:032d}",
+                "to_id": f"mem_{index + 2:032d}",
+                "relationship": "CONTRADICTS",
+                "reason": "One source says three retries, another says five. " * 3,
+            }
+            for index in range(20)
+        ],
+        "retrieval_trace": trace,
+    }
+    artifact = {
+        "id": new_id("art"),
+        "name": "Memory Work · Payments release readiness",
+        "artifact_type": "brief",
+        "revisions": [
+            {
+                "id": new_id("arev"),
+                "content": "# Payments release readiness\n\n" + "Blocked on M42. " * 400,
+                "source_ids": [item["source_id"] for item in evidence],
+            }
+        ],
+    }
+    with connect() as conn:
+        conn.execute(
+            "INSERT INTO projects(id,name,repository,status,created_at,updated_at) "
+            "VALUES (?,?,?,?,?,?)",
+            (project_id, "Payments", "", "ready", now, now),
+        )
+        conn.execute(
+            """INSERT INTO memory_work
+            (id,workspace_id,project_id,objective,status,requested_by,target_connector,
+             context_envelope_id,artifact_id,confidence,context_json,created_at,updated_at)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (
+                work_id,
+                "ws_test",
+                project_id,
+                "Prepare a release readiness brief for the payments worker",
+                "completed",
+                "Test operator",
+                "",
+                context["context_envelope_id"],
+                artifact["id"],
+                0.81,
+                json.dumps(context),
+                now,
+                now,
+            ),
+        )
+        for position, (step_type, output) in enumerate(
+            [
+                (
+                    "context",
+                    {"confidence": 0.81, "sources": [item["source_title"] for item in evidence]},
+                ),
+                ("deliverable", {"artifact_id": artifact["id"], "artifact": artifact}),
+                ("verification", {"source_count": 20, "memory_count": 40}),
+            ],
+            start=1,
+        ):
+            conn.execute(
+                """INSERT INTO memory_work_steps
+                (id,work_id,position,step_type,title,description,status,approval_required,
+                 risk_level,connector,input_json,output_json,resolved_by,created_at,updated_at)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (
+                    new_id("wstep"),
+                    work_id,
+                    position,
+                    step_type,
+                    step_type.title(),
+                    f"{step_type.title()} step",
+                    "completed",
+                    0,
+                    "low",
+                    "",
+                    "{}",
+                    json.dumps(output),
+                    "",
+                    now,
+                    now,
+                ),
+            )
+        for index in range(12):
+            conn.execute(
+                "INSERT INTO memory_work_events VALUES (?,?,?,?,?,?)",
+                (
+                    new_id("wevt"),
+                    work_id,
+                    "work.updated",
+                    f"Memory Work event {index} recorded a state change.",
+                    json.dumps({"status": "completed", "index": index}),
+                    now,
+                ),
+            )
+    return project_id, work_id, evidence, trace

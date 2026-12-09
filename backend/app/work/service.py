@@ -48,6 +48,41 @@ HIGH_RISK_TERMS = {
     "rotate",
     "secret",
 }
+# The default packet must fit an agent's context window. 16 KB holds every
+# evidence citation, up to fifteen memories, and the recent events.
+COMPACT_PACKET_BYTES = 16 * 1024
+COMPACT_EVIDENCE_CHARS = 400
+COMPACT_MEMORY_LIMIT = 15
+COMPACT_MEMORY_CHARS = 300
+COMPACT_ANSWER_CHARS = 2_000
+COMPACT_EVENT_LIMIT = 10
+# Tried in order when an unusually large packet would still exceed the budget:
+# snippets and memory statements shrink, but a citation's title and path never
+# do, so every evidence item can still be opened.
+_COMPACT_SHRINK_STEPS = (
+    (COMPACT_EVIDENCE_CHARS, COMPACT_MEMORY_CHARS),
+    (320, 240),
+    (240, 200),
+    (160, 160),
+    (100, 120),
+    (60, 80),
+    (0, 0),
+)
+DETAILS = {"compact", "full"}
+
+
+def _clip_text(text: str, limit: int) -> str:
+    """Cut text to at most ``limit`` characters, marking where it ends."""
+    if limit <= 0:
+        return ""
+    text = text.strip()
+    if len(text) <= limit:
+        return text
+    return text[: limit - 1].rstrip() + "…"
+
+
+def _packet_bytes(payload: dict[str, Any]) -> int:
+    return len(json.dumps(payload, separators=(",", ":"), default=str).encode("utf-8"))
 
 
 class MemoryWorkService:
@@ -196,7 +231,7 @@ class MemoryWorkService:
                 "No source-backed context met the work threshold.",
                 {"objective": objective},
             )
-            return self.get(work_id) or {}
+            return self.get(work_id, detail="full") or {}
 
         artifact = (
             {}
@@ -305,7 +340,7 @@ class MemoryWorkService:
             requested_by or "orgmemory",
             {"work_id": work_id, "status": status, "connector": connector},
         )
-        return self.get(work_id) or {}
+        return self.get(work_id, detail="full") or {}
 
     def approve_and_post_slack(
         self,
@@ -400,7 +435,7 @@ class MemoryWorkService:
                 resolved_by,
                 {"work_id": work_id, "step_id": step_id, "error": error},
             )
-            return self.get(work_id) or {}
+            return self.get(work_id, detail="full") or {}
 
         completed_at = utcnow()
         with connect() as conn:
@@ -449,7 +484,7 @@ class MemoryWorkService:
                 "source_url": output.get("source_url", ""),
             },
         )
-        return self.get(work_id) or {}
+        return self.get(work_id, detail="full") or {}
 
     def list(
         self,
@@ -481,9 +516,13 @@ class MemoryWorkService:
         )
         return [self._hydrate(item, include_context=False) for item in records]
 
-    def get(self, work_id: str) -> dict[str, Any] | None:
+    def get(self, work_id: str, detail: str = "compact") -> dict[str, Any] | None:
+        if detail not in DETAILS:
+            raise ValueError("detail must be 'compact' or 'full'")
         item = row("SELECT * FROM memory_work WHERE id=?", (work_id,))
-        return self._hydrate(item, include_context=True) if item else None
+        if not item:
+            return None
+        return self._hydrate(item, include_context=True, detail=detail)
 
     @staticmethod
     def _reject_self_approval(work_id: str, resolved_by: str) -> None:
@@ -527,7 +566,7 @@ class MemoryWorkService:
             f"{step['title']} was {step_status}.",
             {"step_id": step_id, "resolved_by": resolved_by},
         )
-        return self.get(work_id) or {}
+        return self.get(work_id, detail="full") or {}
 
     def complete_step(
         self,
@@ -574,7 +613,7 @@ class MemoryWorkService:
             f"{step['title']} completed and reported evidence.",
             {"step_id": step_id, "completed_by": completed_by, "output": output},
         )
-        return self.get(work_id) or {}
+        return self.get(work_id, detail="full") or {}
 
     def _save_work_package(
         self, work_id: str, project_id: str, objective: str, context: dict[str, Any]
@@ -618,7 +657,9 @@ class MemoryWorkService:
             str(context.get("context_envelope_id") or ""),
         )
 
-    def _hydrate(self, item: dict[str, Any], *, include_context: bool) -> dict[str, Any]:
+    def _hydrate(
+        self, item: dict[str, Any], *, include_context: bool, detail: str = "full"
+    ) -> dict[str, Any]:
         payload = decode(item)
         if not include_context:
             payload.pop("context", None)
@@ -662,6 +703,107 @@ class MemoryWorkService:
                     "Return the execution result and evidence to MemoryWorks.",
                 ],
             }
+            if detail == "compact":
+                payload = self._compact_packet(payload)
+        return payload
+
+    def _compact_packet(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Shrink a work packet to fit an agent context window.
+
+        Citations keep their title, path, and enough snippet to recognise the
+        source; the retrieval mechanics, full chunk text, and duplicated
+        context are left to ``detail="full"``.
+        """
+        context = dict(payload.get("context") or {})
+        context["evidence"] = [
+            self._compact_evidence(item, COMPACT_EVIDENCE_CHARS)
+            for item in context.get("evidence") or []
+        ]
+        context["memory_units"] = [
+            self._compact_memory(unit, COMPACT_MEMORY_CHARS)
+            for unit in (context.get("memory_units") or [])[:COMPACT_MEMORY_LIMIT]
+        ]
+        context.pop("retrieval_trace", None)
+        context["updates_count"] = len(context.pop("updates", None) or [])
+        context["conflicts_count"] = len(context.pop("conflicts", None) or [])
+        context["answer"] = _clip_text(str(context.get("answer") or ""), COMPACT_ANSWER_CHARS)
+        payload["context"] = context
+        payload["steps"] = [self._compact_step(step) for step in payload.get("steps") or []]
+        events = list(payload.get("events") or [])
+        payload["event_count"] = len(events)
+        payload["events"] = [self._compact_event(event) for event in events[-COMPACT_EVENT_LIMIT:]]
+        payload["agent_packet"] = {
+            "work_id": payload["id"],
+            "objective": payload["objective"],
+            "project_id": payload["project_id"],
+            "context_envelope_id": payload["context_envelope_id"],
+            "target_connector": payload["target_connector"],
+            # The context and steps live once, at the top level.
+            "context_ref": "#/context",
+            "steps_ref": "#/steps",
+            "constraints": [
+                "Use only authorized source-backed company context.",
+                "Do not perform consequential actions without approval.",
+                "Return the execution result and evidence to MemoryWorks.",
+            ],
+        }
+        return self._fit_compact(payload)
+
+    @staticmethod
+    def _compact_evidence(item: dict[str, Any], limit: int) -> dict[str, Any]:
+        snippet = " ".join(str(item.get("snippet") or item.get("exact_chunk") or "").split())
+        score = item.get("relevance")
+        if score is None:
+            score = item.get("confidence", item.get("score", 0))
+        return {
+            "source_title": item.get("source_title") or item.get("title") or "",
+            "source_url": item.get("source_url") or "",
+            "source_id": item.get("source_id") or "",
+            "snippet": _clip_text(snippet, limit),
+            "score": score,
+        }
+
+    @staticmethod
+    def _compact_memory(unit: dict[str, Any], limit: int) -> dict[str, Any]:
+        statement = " ".join(str(unit.get("content") or "").split())
+        return {
+            "id": unit.get("id", ""),
+            "type": unit.get("type", ""),
+            "content": _clip_text(statement, limit),
+            "confidence": unit.get("confidence", 0),
+        }
+
+    @staticmethod
+    def _compact_step(step: dict[str, Any]) -> dict[str, Any]:
+        step = dict(step)
+        output = dict(step.get("output") or {})
+        artifact = output.pop("artifact", None)
+        if isinstance(artifact, dict) and artifact.get("id") and not output.get("artifact_id"):
+            output["artifact_id"] = artifact["id"]
+        sources = output.pop("sources", None)
+        if sources is not None:
+            output["source_count"] = len(sources)
+        step["output"] = output
+        return step
+
+    @staticmethod
+    def _compact_event(event: dict[str, Any]) -> dict[str, Any]:
+        return {key: event.get(key) for key in ("id", "event_type", "summary", "created_at")}
+
+    def _fit_compact(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Shrink snippets, never citations, until the packet fits 16 KB."""
+        context = payload["context"]
+        for evidence_chars, memory_chars in _COMPACT_SHRINK_STEPS:
+            for item in context.get("evidence") or []:
+                item["snippet"] = _clip_text(str(item.get("snippet") or ""), evidence_chars)
+            for unit in context.get("memory_units") or []:
+                unit["content"] = _clip_text(str(unit.get("content") or ""), memory_chars)
+            if _packet_bytes(payload) <= COMPACT_PACKET_BYTES:
+                return payload
+        # Only a pathological packet reaches this: keep every citation openable.
+        context["answer"] = ""
+        context["memory_units"] = (context.get("memory_units") or [])[:5]
+        payload["events"] = (payload.get("events") or [])[-5:]
         return payload
 
     def _step(

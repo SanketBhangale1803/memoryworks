@@ -80,7 +80,7 @@ export default function MemoryWorkPage() {
     if (!nextProjectId) return;
     const items = await api<WorkItem[]>(`/api/work?project_id=${encodeURIComponent(nextProjectId)}`);
     setHistory(items);
-    if (openLatest && items[0]) setWork(await api<WorkItem>(`/api/work/${items[0].id}`));
+    if (openLatest && items[0]) setWork(await api<WorkItem>(`/api/work/${items[0].id}?detail=full`));
   }, []);
 
   useEffect(() => {
@@ -142,7 +142,7 @@ export default function MemoryWorkPage() {
   async function openWork(id: string) {
     setError("");
     try {
-      setWork(await api<WorkItem>(`/api/work/${id}`));
+      setWork(await api<WorkItem>(`/api/work/${id}?detail=full`));
       window.scrollTo({ top: 0, behavior: "smooth" });
     } catch (exc) {
       reportApiFailure(exc, setError);

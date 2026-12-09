@@ -3160,9 +3160,13 @@ def _authorize_memory_work(work_id: str, authorization: str | None, *, write: bo
 
 
 @router.get("/work/{work_id}")
-def get_memory_work(work_id: str, authorization: str | None = Header(default=None)):
+def get_memory_work(
+    work_id: str,
+    detail: str = Query(default="compact", pattern="^(compact|full)$"),
+    authorization: str | None = Header(default=None),
+):
     _authorize_memory_work(work_id, authorization)
-    return memory_work.get(work_id)
+    return memory_work.get(work_id, detail)
 
 
 @router.post("/work/{work_id}/steps/{step_id}/resolve")

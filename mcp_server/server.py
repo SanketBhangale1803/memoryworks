@@ -418,9 +418,16 @@ def orgmemory_list_work(project_id: str = "", limit: int = 100) -> dict:
 
 
 @mcp.tool(annotations=READ_ONLY, meta={"orgmemory/toolKind": "read"})
-def orgmemory_get_work(work_id: str) -> dict:
-    """Get the portable agent packet, activated context, evidence, steps, and constraints."""
-    return call("GET", f"/api/work/{work_id}")
+def orgmemory_get_work(work_id: str, detail: str = "compact") -> dict:
+    """Get the agent packet: context, evidence, steps, and constraints.
+
+    ``detail="compact"`` (the default) fits a context window and keeps every
+    citation's title and path. Pass ``detail="full"`` for complete chunk text,
+    the retrieval trace, and every event.
+    """
+    if detail not in {"compact", "full"}:
+        raise ValueError("detail must be 'compact' or 'full'")
+    return call("GET", f"/api/work/{work_id}?detail={detail}")
 
 
 def orgmemory_resolve_work_step(
