@@ -10,13 +10,18 @@ from collections import Counter
 from collections.abc import Iterator
 from collections.abc import Set as AbstractSet
 from contextlib import contextmanager, suppress
+from functools import cached_property
+from time import sleep
 from typing import Any
 from uuid import uuid4
 
-from .arcade_client import ArcadeClient
+from app.core import activity
+from app.core.config import settings
+
+from .arcade_client import ArcadeClient, ArcadeDBError
 from .base import WINDOW_BOOST, GraphEvidence, GraphStore, decode_terms
 from .graph_ranker import _tokens, rank_prepared, rank_records
-from .migrations import ACTIVATION_VECTOR_DIMENSIONS, CHUNK_VECTOR_INDEX, schema_commands
+from .migrations import ACTIVATION_VECTOR_FIELDS, schema_commands, vector_index_command
 from .project_index import (
     PreparedChunks,
     ProjectTooLargeToIndex,
@@ -58,18 +63,9 @@ _PROJECT_EDGE_SOURCES: tuple[tuple[str, str], ...] = (("Project", "id"),) + tupl
     if vertex_type != "Project"
 )
 
-_CHUNK_ACTIVATION_ARRAYS = ("embedding", "activation_terms")
-_EMBEDDING_PROJECTION = "ifnull(original_embedding, embedding) AS embedding"
-
-
-def _index_vector(vector: list[float]) -> list[float]:
-    # Padding both operands preserves cosine. Keep the original width to
-    # exclude vectors from differently sized models, just as the ranker does.
-    if len(vector) > ACTIVATION_VECTOR_DIMENSIONS:
-        raise ValueError(
-            f"ArcadeDB activation supports up to {ACTIVATION_VECTOR_DIMENSIONS} dimensions"
-        )
-    return vector + [0.0] * (ACTIVATION_VECTOR_DIMENSIONS - len(vector))
+_CHUNK_ACTIVATION_ARRAYS = ("embedding", "unindexed_embedding", "activation_terms")
+_EMBEDDING_PROJECTION = "ifnull(embedding, unindexed_embedding) AS embedding"
+_DIMENSION_MISMATCH = re.compile(r"does not match index dimension (\d+)")
 
 
 def _read_embedding(value: Any) -> list[float]:
@@ -81,18 +77,18 @@ def _read_embedding(value: Any) -> list[float]:
     return value if isinstance(value, list) else []
 
 
-def _chunk_activation_fields(chunk: dict[str, Any]) -> dict[str, Any]:
+def _chunk_activation_fields(chunk: dict[str, Any], dimensions: int | None) -> dict[str, Any]:
     fields: dict[str, Any] = {}
     if "embedding" in chunk:
         embedding = _read_embedding(chunk["embedding"])
+        indexable = len(embedding) == dimensions
+        # The index rejects other widths. Keep exactly one copy of the vector,
+        # in the unindexed field when full ranking is the only consumer.
         fields.update(
-            embedding=_index_vector(embedding) if embedding else None,
-            embedding_dimensions=len(embedding),
-            embedding_has_norm=any(embedding),
-            # Full ranking and evidence keep the provider's unpadded vector.
-            original_embedding=(
-                json.dumps(embedding) if len(embedding) != ACTIVATION_VECTOR_DIMENSIONS else None
-            ),
+            embedding=embedding if indexable else None,
+            unindexed_embedding=embedding if embedding and not indexable else None,
+            embedding_dimensions=len(embedding) if dimensions is not None else None,
+            embedding_has_norm=indexable and any(embedding),
         )
     if "search_terms" in chunk:
         fields["activation_terms"] = sorted(
@@ -132,11 +128,13 @@ class ArcadeDBGraphStore(GraphStore):
     # document's chunks and edges commit in a few round trips, small enough that
     # one request stays a few megabytes even with embeddings in every chunk.
     BATCH_SIZE = 200
-    ACTIVATION_BACKFILL_BATCH = 256
+    ACTIVATION_BACKFILL_BATCH = 100
+    ACTIVATION_BACKFILL_PAUSE = 0.25
 
     def __init__(self, client: ArcadeClient | None = None):
         self.client = client or ArcadeClient()
         self._local = threading.local()
+        self._activation_dimensions: int | None = None
         # project id -> (project version, chunk count) for projects over the cap
         self._too_large: dict[str, tuple[tuple[Any, ...], int]] = {}
 
@@ -224,18 +222,78 @@ class ArcadeDBGraphStore(GraphStore):
         self.client.ensure_database()
         for command in schema_commands():
             try:
-                if command == CHUNK_VECTOR_INDEX and self.client.query(
-                    "SELECT id FROM KnowledgeChunk WHERE embedding_dimensions IS NULL "
-                    "AND embedding IS NOT NULL LIMIT 1"
-                ):
-                    # The worker converts legacy JSON vectors in bounded pages
-                    # before building the fixed-width index on this property.
-                    continue
                 self.client.command(command)
             except Exception as exc:
                 message = str(exc).lower()
                 if "already exists" not in message and "already defined" not in message:
                     raise
+        self._initialize_activation_indexes()
+
+    @cached_property
+    def _provider_dimensions(self) -> int:
+        from app.retrieval.semantic import get_semantic_provider
+
+        dimensions = len(get_semantic_provider().embed_query("MemoryWorks activation index"))
+        if not dimensions:
+            raise ValueError("The active embedding provider returned an empty vector")
+        return dimensions
+
+    def _index_width_matches(self, name: str, dimensions: int) -> bool:
+        # schema:indexes in ArcadeDB 26.5.1 omits dimensions. The cosine index
+        # checks width before rejecting a zero query, so this probes metadata
+        # without searching or triggering a graph build.
+        try:
+            self.client.query(
+                "SELECT vectorNeighbors(:index_name, :probe_vector, 1) AS neighbours",
+                {"index_name": name, "probe_vector": [0.0] * dimensions},
+            )
+        except ArcadeDBError as exc:
+            if "zero vector" in str(exc):
+                return True
+            mismatch = _DIMENSION_MISMATCH.search(str(exc))
+            if not mismatch:
+                raise
+            logger.warning(
+                "ArcadeDB HCAG activation unavailable. %s has width %s and the active provider has width %d.",
+                name,
+                mismatch.group(1),
+                dimensions,
+            )
+            return False
+        return True
+
+    def _initialize_activation_indexes(self) -> None:
+        self._activation_dimensions = None
+        dimensions = self._provider_dimensions
+        names = {f"{node_type}[{field}]" for node_type, field in ACTIVATION_VECTOR_FIELDS}
+        existing = {
+            row["name"]
+            for row in self.client.query(
+                "SELECT name FROM schema:indexes WHERE name IN :names", {"names": sorted(names)}
+            )
+        }
+        if not all(self._index_width_matches(name, dimensions) for name in sorted(existing)):
+            return
+        for node_type, field in ACTIVATION_VECTOR_FIELDS:
+            name = f"{node_type}[{field}]"
+            if name in existing:
+                continue
+            if node_type == "KnowledgeChunk" and self.client.query(
+                "SELECT id FROM KnowledgeChunk WHERE embedding_dimensions IS NULL "
+                "AND embedding IS NOT NULL LIMIT 1"
+            ):
+                # The worker moves incompatible legacy vectors out of the
+                # indexed property before building the chunk index.
+                continue
+            self.client.command(vector_index_command(node_type, field, dimensions))
+            if not self._index_width_matches(name, dimensions):
+                return
+        self._activation_dimensions = dimensions
+
+    def _require_activation_dimensions(self) -> int:
+        if self._activation_dimensions is None:
+            raise RuntimeError("ArcadeDB HCAG activation is unavailable. Check the startup logs.")
+        return self._activation_dimensions
 
     def _upsert(
         self, vertex_type: str, payload: dict[str, Any], *, arrays: tuple[str, ...] = ()
@@ -423,7 +481,7 @@ class ArcadeDBGraphStore(GraphStore):
         self._upsert("KnowledgeItem", item)
 
     def upsert_chunk(self, chunk: dict[str, Any]) -> None:
-        fields = _chunk_activation_fields(chunk)
+        fields = _chunk_activation_fields(chunk, self._activation_dimensions)
         project_id = chunk.get("project_id")
         item_id = chunk.get("item_id")
         if project_id and item_id is None and (fields or "context_window" in chunk):
@@ -475,8 +533,6 @@ class ArcadeDBGraphStore(GraphStore):
     )
 
     def _load_chunks(self, project_id: str) -> list[dict[str, Any]]:
-        from app.core.config import settings
-
         limit = settings.graph_index_max_project_chunks
         version = project_version(project_id)
         known = self._too_large.get(project_id)
@@ -549,6 +605,7 @@ class ArcadeDBGraphStore(GraphStore):
     ) -> list[tuple[str, float]]:
         if limit <= 0:
             return []
+        dimensions = self._require_activation_dimensions()
         params: dict[str, Any] = {"project_id": project_id, "limit": limit}
         ready = " AND activation_chunk_count>0"
         terms = list(dict.fromkeys(term.casefold() for term in terms))
@@ -580,8 +637,8 @@ class ArcadeDBGraphStore(GraphStore):
                 "(CASE WHEN context_windows CONTAINSANY :windows THEN :window_boost ELSE 0.0 END)"
             )
         candidates = ""
-        if vector_weight and any(query_embedding):
-            vector = _index_vector(query_embedding)
+        if vector_weight and len(query_embedding) == dimensions and any(query_embedding):
+            vector = query_embedding
             params.update(
                 dimensions=len(query_embedding), query_vector=vector, vector_weight=vector_weight
             )
@@ -701,11 +758,14 @@ class ArcadeDBGraphStore(GraphStore):
     ) -> list[dict[str, Any]]:
         if limit <= 0:
             return []
+        dimensions = self._require_activation_dimensions()
         params: dict[str, Any] = {"project_id": project_id, "limit": limit}
         select = f"SELECT {self.CHUNK_FIELDS} FROM KnowledgeChunk WHERE project_id=:project_id"
         if not any(query_embedding):
             return self._activation_chunks(self.client.query(select + " LIMIT :limit", params))
-        params.update(dimensions=len(query_embedding), query_vector=_index_vector(query_embedding))
+        if len(query_embedding) != dimensions:
+            return []
+        params.update(dimensions=dimensions, query_vector=query_embedding)
         rows = self._vector_neighbours(
             "KnowledgeChunk",
             "embedding",
@@ -734,13 +794,8 @@ class ArcadeDBGraphStore(GraphStore):
         counts = {
             term: self._activation_count(
                 "KnowledgeChunk",
-                " AND (activation_terms CONTAINS :term OR (activation_terms IS NULL AND "
-                "search_terms.toLowerCase() MATCHES :legacy_term))",
-                {
-                    **params,
-                    "term": term,
-                    "legacy_term": rf".*(?:\[|,)\s*{re.escape(json.dumps(term))}\s*(?:,|\]).*",
-                },
+                " AND activation_terms CONTAINS :term",
+                {**params, "term": term},
             )
             for term in dict.fromkeys(term.casefold() for term in terms)
         }
@@ -982,8 +1037,14 @@ class ArcadeDBGraphStore(GraphStore):
     def _activation_pages(
         self, node_type: str, fields: str, pending: str
     ) -> Iterator[list[dict[str, Any]]]:
+        counted = self.client.query(f"SELECT count(*) AS n FROM {node_type} WHERE {pending}")
+        total = int(counted[0].get("n") or 0) if counted else 0
+        if not total:
+            return
+        done = 0
         cursor = ""
         while True:
+            activity.wait_for_answers(settings.connector_sync_yield_to_answers_seconds)
             page = self.client.query(
                 f"SELECT id,project_id,{fields} FROM {node_type} WHERE id>:cursor AND {pending} "
                 "ORDER BY id LIMIT :limit",
@@ -992,6 +1053,9 @@ class ArcadeDBGraphStore(GraphStore):
             if not page:
                 return
             yield page
+            done += len(page)
+            logger.info("ArcadeDB activation backfill %s %d / %d", node_type, done, total)
+            sleep(self.ACTIVATION_BACKFILL_PAUSE)
             if len(page) < self.ACTIVATION_BACKFILL_BATCH:
                 return
             cursor = page[-1]["id"]
@@ -1025,6 +1089,7 @@ class ArcadeDBGraphStore(GraphStore):
                 break
 
         centroid = [value / vector_count for value in summed] if vector_count else []
+        indexable = len(centroid) == self._activation_dimensions
         # The chunk transaction dirties the item. A slower refresh must never
         # overwrite a summary from a newer writer. Failed refreshes stay dirty
         # and are retried by the startup backfill.
@@ -1036,9 +1101,9 @@ class ArcadeDBGraphStore(GraphStore):
             f"WHERE id=:item_id AND project_id=:project_id AND {expected}",
             {
                 **params,
-                "centroid": _index_vector(centroid) if centroid else None,
+                "centroid": centroid if indexable else None,
                 "dimensions": len(centroid),
-                "has_norm": any(centroid),
+                "has_norm": indexable and any(centroid),
                 "terms": sorted(terms),
                 "windows": sorted(windows),
                 "n": total,
@@ -1048,8 +1113,13 @@ class ArcadeDBGraphStore(GraphStore):
 
     def backfill_activation(self) -> int:
         """Upgrade legacy vector storage and materialize missing source features."""
+        dimensions = self._activation_dimensions
+        if dimensions is None:
+            return 0
         for page in self._activation_pages(
-            "KnowledgeChunk", "embedding,search_terms", "embedding_dimensions IS NULL"
+            "KnowledgeChunk",
+            f"{_EMBEDDING_PROJECTION},search_terms",
+            "embedding_dimensions IS NULL",
         ):
             with self.batch():
                 for chunk in page:
@@ -1057,16 +1127,20 @@ class ArcadeDBGraphStore(GraphStore):
                         {
                             "embedding": chunk.get("embedding"),
                             "search_terms": chunk.get("search_terms"),
-                        }
+                        },
+                        dimensions,
                     )
                     self._write(
                         "UPDATE KnowledgeChunk SET embedding=:embedding, "
-                        "original_embedding=:original_embedding, embedding_dimensions=:embedding_dimensions, "
+                        "unindexed_embedding=:unindexed_embedding, embedding_dimensions=:embedding_dimensions, "
                         "embedding_has_norm=:embedding_has_norm, activation_terms=:activation_terms "
                         "WHERE id=:id AND project_id=:project_id AND embedding_dimensions IS NULL",
                         {**fields, "id": chunk["id"], "project_id": chunk["project_id"]},
                     )
-        self.client.command(CHUNK_VECTOR_INDEX)
+        self.client.command(vector_index_command("KnowledgeChunk", "embedding", dimensions))
+        if not self._index_width_matches("KnowledgeChunk[embedding]", dimensions):
+            self._activation_dimensions = None
+            return 0
 
         upgraded = 0
         for page in self._activation_pages(
@@ -1112,7 +1186,7 @@ class ArcadeDBGraphStore(GraphStore):
                 )
             else:
                 fields = (
-                    f"*, {_EMBEDDING_PROJECTION}, null AS original_embedding "
+                    f"*, {_EMBEDDING_PROJECTION}, null AS unindexed_embedding "
                     if vertex_type == "KnowledgeChunk"
                     else ""
                 )
@@ -1123,7 +1197,7 @@ class ArcadeDBGraphStore(GraphStore):
             for record in records:
                 record = dict(record)
                 if vertex_type == "KnowledgeChunk":
-                    record.pop("original_embedding", None)
+                    record.pop("unindexed_embedding", None)
                 record["node_type"] = vertex_type
                 output.append(record)
                 if len(output) >= limit:

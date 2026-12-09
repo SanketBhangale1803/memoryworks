@@ -13,14 +13,17 @@ from typing import Any
 
 import pytest
 
+from app.core import activity
+from app.graph import arcadedb_store
+from app.graph.arcade_client import ArcadeDBError
 from app.graph.arcadedb_store import ArcadeDBGraphStore
 from app.graph.migrations import (
-    ACTIVATION_VECTOR_DIMENSIONS,
-    CHUNK_VECTOR_INDEX,
     VERTEX_TYPES,
     schema_commands,
+    vector_index_command,
 )
 from app.graph.schema import EDGE_TYPES, PROJECT_SCOPED_VERTEX_TYPES
+from app.retrieval import semantic
 
 
 class FakeClient:
@@ -28,6 +31,9 @@ class FakeClient:
         self.commands: list[tuple[str, dict[str, Any], str]] = []
         self.queries: list[tuple[str, dict[str, Any], str]] = []
         self.query_results = query_results or {}
+
+    def ensure_database(self) -> None:
+        pass
 
     def command(self, command: str, params: dict[str, Any] | None = None, language: str = "sql"):
         self.commands.append((command, dict(params or {}), language))
@@ -39,6 +45,12 @@ class FakeClient:
             if marker in command:
                 return result
         return []
+
+
+def _activation_store(client: FakeClient) -> ArcadeDBGraphStore:
+    store = ArcadeDBGraphStore(client)
+    store._activation_dimensions = 2
+    return store
 
 
 def test_writes_outside_a_batch_are_sent_at_once():
@@ -173,7 +185,9 @@ def test_list_edges_walks_out_edges_once():
     assert all(q[1]["limit"] <= 100 for q in non_repo_queries)
 
 
-def test_initialize_ignores_existing_schema_errors():
+def test_initialize_ignores_existing_schema_errors(monkeypatch):
+    monkeypatch.setattr(ArcadeDBGraphStore, "_provider_dimensions", 2)
+
     class ExistingSchemaClient:
         def __init__(self) -> None:
             self.calls = 0
@@ -181,7 +195,9 @@ def test_initialize_ignores_existing_schema_errors():
         def ensure_database(self) -> None:
             return None
 
-        def query(self, command: str) -> list:
+        def query(self, command: str, params=None) -> list:
+            if "schema:indexes" in command:
+                return [{"name": name} for name in params["names"]]
             return []
 
         def command(
@@ -239,16 +255,56 @@ def test_the_startup_backfill_upgrades_only_stale_chunks(graph):
     assert hcag.backfill_existing_chunks()["chunks_upgraded"] == 0
 
 
-def test_activation_schema_indexes_vectors_and_exact_terms():
+def test_activation_schema_indexes_provider_width_and_exact_terms(monkeypatch):
+    queries = []
+
+    class Provider:
+        def embed_query(self, text):
+            queries.append(text)
+            return [1.0] * 384
+
+    monkeypatch.setattr(semantic, "get_semantic_provider", Provider)
+    client = FakeClient()
+    store = ArcadeDBGraphStore(client)
+    store.initialize()
+    store.initialize()
+
+    assert len(queries) == 1
+    vector_ddl = [command for command, _, _ in client.commands if "LSM_VECTOR" in command]
+    assert set(vector_ddl) == {
+        vector_index_command("KnowledgeChunk", "embedding", 384),
+        vector_index_command("KnowledgeItem", "centroid", 384),
+    }
     commands = schema_commands()
-    assert CHUNK_VECTOR_INDEX in commands
-    assert any("KnowledgeItem (centroid) LSM_VECTOR" in command for command in commands)
     assert any(
         "KnowledgeItem (project_id, search_terms BY ITEM)" in command for command in commands
     )
     assert any(
         "KnowledgeChunk (project_id, activation_terms BY ITEM)" in command for command in commands
     )
+
+
+@pytest.mark.parametrize("index_name", ["KnowledgeChunk[embedding]", "KnowledgeItem[centroid]"])
+def test_mismatched_index_disables_activation_without_rebuilding(monkeypatch, caplog, index_name):
+    monkeypatch.setattr(ArcadeDBGraphStore, "_provider_dimensions", 384)
+
+    class MismatchedIndex(FakeClient):
+        def query(self, command, params=None, language="sql"):
+            super().query(command, params, language)
+            if "schema:indexes" in command:
+                return [{"name": index_name}]
+            assert params["probe_vector"] == [0.0] * 384
+            raise ArcadeDBError("Query vector dimension 384 does not match index dimension 96")
+
+    client = MismatchedIndex()
+    store = ArcadeDBGraphStore(client)
+    store.initialize()
+
+    assert index_name in caplog.text and "width 96" in caplog.text and "width 384" in caplog.text
+    assert store.backfill_activation() == 0
+    with pytest.raises(RuntimeError, match="activation is unavailable"):
+        store.nearest_chunks("p", [1.0] * 384)
+    assert all("LSM_VECTOR" not in command for command, _, _ in client.commands)
 
 
 def test_activation_counts_source_idf_and_rescores_vector_term_and_window_matches():
@@ -268,7 +324,7 @@ def test_activation_counts_source_idf_and_rescores_vector_term_and_window_matche
             return [{"id": "outside-window", "score": params["weight1"]}]
 
     client = ActivationClient()
-    result = ArcadeDBGraphStore(client).activate_sources(
+    result = _activation_store(client).activate_sources(
         "p",
         [1.0, 0.0],
         ["Before", "payments-service", "before"],
@@ -282,7 +338,7 @@ def test_activation_counts_source_idf_and_rescores_vector_term_and_window_matche
     vector_query, vector_params, _ = client.queries[3]
     assert "KnowledgeItem[centroid]" in vector_query and "filter: (SELECT @rid" in vector_query
     assert vector_params["limit"] == 3 and vector_params["dimensions"] == 2
-    assert len(vector_params["query_vector"]) == ACTIVATION_VECTOR_DIMENSIONS
+    assert vector_params["query_vector"] == [1.0, 0.0]
     query = client.queries[-1][0]
     assert "OR context_windows CONTAINSANY :windows" in query
     assert "THEN :window_boost ELSE 0.0 END" in query
@@ -313,7 +369,7 @@ def test_neighbours_follow_scoped_edges_and_thread_key_without_loading_vertices(
     assert client.queries[3][1]["limit"] == 1
 
 
-def test_chunks_for_items_and_nearest_chunks_project_the_original_embeddings():
+def test_chunks_for_items_and_nearest_chunks_preserve_embeddings():
     client = FakeClient(
         {
             "item_id IN": [{"id": "leaf", "item_id": "item", "embedding": "[1.0, 0.0]"}],
@@ -322,7 +378,7 @@ def test_chunks_for_items_and_nearest_chunks_project_the_original_embeddings():
             ],
         }
     )
-    store = ArcadeDBGraphStore(client)
+    store = _activation_store(client)
 
     assert store.chunks_for_items("p", []) == []
     assert store.chunks_for_items("p", ["item"]) == [
@@ -336,6 +392,20 @@ def test_chunks_for_items_and_nearest_chunks_project_the_original_embeddings():
     assert items[1]["item_ids"] == ["item"]
     assert "filter: (SELECT @rid FROM KnowledgeChunk WHERE project_id=:project_id" in vector[0]
     assert vector[1]["limit"] == 1 and vector[1]["dimensions"] == 2
+    assert store.nearest_chunks("p", [1.0]) == []
+    assert len(client.queries) == 2
+
+
+def test_writes_keep_one_native_copy_of_vectors_with_other_widths():
+    client = FakeClient()
+    store = _activation_store(client)
+    store.upsert_chunk({"id": "other", "project_id": "p", "embedding": [0.5, 1.0, 0.0]})
+
+    ((_, params, _),) = client.commands
+    assert params["embedding"] is None
+    assert params["unindexed_embedding"] == [0.5, 1.0, 0.0]
+    assert params["embedding_dimensions"] == 3
+    assert params["embedding_has_norm"] is False
 
 
 def test_term_statistics_counts_project_chunks_and_exact_terms():
@@ -354,7 +424,8 @@ def test_term_statistics_counts_project_chunks_and_exact_terms():
         for sql, params, _ in client.queries
     )
     assert "activation_terms CONTAINS :term" in client.queries[1][0]
-    assert '"payments\\-service"' in client.queries[1][1]["legacy_term"]
+    assert "MATCHES" not in client.queries[1][0]
+    assert client.queries[1][1] == {"project_id": "p", "term": "payments-service"}
 
 
 def test_chunk_batch_marks_item_dirty_atomically_and_refreshes_its_centroid_once():
@@ -374,7 +445,7 @@ def test_chunk_batch_marks_item_dirty_atomically_and_refreshes_its_centroid_once
             ]
         }
     )
-    store = ArcadeDBGraphStore(client)
+    store = _activation_store(client)
     with store.batch():
         for chunk_id in ("a", "b"):
             store.upsert_chunk(
@@ -393,9 +464,10 @@ def test_chunk_batch_marks_item_dirty_atomically_and_refreshes_its_centroid_once
     assert script.count("UPDATE KnowledgeItem SET activation_revision=") == 1
     assert script.index("UPDATE KnowledgeItem") < script.index("COMMIT RETRY")
     assert params["s0_embedding_dimensions"] == 2
-    assert params["s0_original_embedding"] == "[1.0, 0.0]"
+    assert params["s0_embedding"] == [1.0, 0.0]
+    assert params["s0_unindexed_embedding"] is None
     assert params["s0_activation_terms"] == ["before", "payments-service"]
-    assert summary["s0_centroid"][:2] == [0.5, 0.5]
+    assert summary["s0_centroid"] == [0.5, 0.5]
     assert summary["s0_terms"] == ["before", "payments-service"]
     assert summary["s0_windows"] == ["incident.active", "project_memory"]
     assert summary["s0_revision"] == params["s2_revision"]
@@ -403,20 +475,53 @@ def test_chunk_batch_marks_item_dirty_atomically_and_refreshes_its_centroid_once
     assert client.queries[0][1]["item_id"] == "i"
 
 
-def test_activation_backfill_pages_legacy_chunks_and_items_before_creating_summaries(monkeypatch):
+def test_activation_backfill_yields_logs_and_resumes_pending_pages(monkeypatch, caplog):
+    assert ArcadeDBGraphStore.ACTIVATION_BACKFILL_BATCH == 100
     monkeypatch.setattr(ArcadeDBGraphStore, "ACTIVATION_BACKFILL_BATCH", 1)
+    events = []
+    pauses = []
+    monkeypatch.setattr(activity, "wait_for_answers", lambda _: events.append("wait"))
+    caplog.set_level("INFO", logger=arcadedb_store.__name__)
+
+    def pause(seconds):
+        assert events[-1] == "commit"
+        assert 0 < seconds < 1
+        events.append("sleep")
+        pauses.append(seconds)
+        if len(pauses) == 1:
+            raise InterruptedError("worker stopped after committing a page")
+
+    monkeypatch.setattr(arcadedb_store, "sleep", pause)
 
     class LegacyClient(FakeClient):
+        pending_chunks = ["c1", "c2"]
+        pending_items = ["i"]
+
         def query(self, command, params=None, language="sql"):
             super().query(command, params, language)
-            if "cursor" not in params or params["cursor"]:
+            chunks = "FROM KnowledgeChunk" in command
+            pending = self.pending_chunks if chunks else self.pending_items
+            if "count(*)" in command:
+                return [{"n": len(pending)}]
+            if not params or "cursor" not in params:
                 return []
-            if "FROM KnowledgeChunk" in command:
+            assert events[-1] == "wait"
+            events.append("page")
+            assert params["limit"] == 1 and "ORDER BY id LIMIT :limit" in command
+            assert (
+                "embedding_dimensions IS NULL" in command
+                if chunks
+                else "activation_chunk_count IS NULL" in command
+            )
+            ids = [id_ for id_ in pending if id_ > params["cursor"]]
+            if not ids:
+                return []
+            if chunks:
                 return [
                     {
-                        "id": "c",
+                        "id": ids[0],
                         "project_id": "p",
-                        "embedding": "[1.0, 0.0]",
+                        "embedding": "[1.0, 0.0]" if ids[0] == "c1" else "[0.0, 1.0, 0.0]",
                         "search_terms": '["Needle"]',
                     }
                 ]
@@ -429,16 +534,31 @@ def test_activation_backfill_pages_legacy_chunks_and_items_before_creating_summa
                 }
             ]
 
-    client = LegacyClient()
-    assert ArcadeDBGraphStore(client).backfill_activation() == 1
+        def command(self, command, params=None, language="sql"):
+            super().command(command, params, language)
+            if "UPDATE KnowledgeChunk" in command:
+                self.pending_chunks.remove(params["s0_id"])
+                events.append("commit")
+            if "UPDATE KnowledgeItem SET centroid" in command:
+                self.pending_items.remove(params["s1_item_id"])
+                events.append("commit")
 
-    pages = [(sql, params) for sql, params, _ in client.queries if "cursor" in params]
-    assert [params["cursor"] for _, params in pages] == ["", "c", "", "i"]
-    assert all(params["limit"] == 1 and "ORDER BY id LIMIT :limit" in sql for sql, params in pages)
-    assert "activation_chunk_count IS NULL" in client.queries[2][0]
-    assert "text" not in client.queries[0][0]
-    convert, index, summarize = client.commands
+    client = LegacyClient()
+    store = _activation_store(client)
+    with pytest.raises(InterruptedError):
+        store.backfill_activation()
+    assert client.pending_chunks == ["c2"]
+    assert "KnowledgeChunk 1 / 2" in caplog.text
+    assert events == ["wait", "page", "commit", "sleep"]
+
+    assert store.backfill_activation() == 1
+    assert not client.pending_chunks and not client.pending_items
+    assert "KnowledgeChunk 1 / 1" in caplog.text and "KnowledgeItem 1 / 1" in caplog.text
+    assert len(pauses) == 3
+    convert, resume, index, summarize = client.commands
+    assert convert[1]["s0_embedding"] == [1.0, 0.0]
     assert convert[1]["s0_activation_terms"] == ["needle"]
-    assert index[0] == CHUNK_VECTOR_INDEX
+    assert resume[1]["s0_embedding"] is None
+    assert resume[1]["s0_unindexed_embedding"] == [0.0, 1.0, 0.0]
+    assert index[0] == vector_index_command("KnowledgeChunk", "embedding", 2)
     assert summarize[1]["s0_thread_key"] == "p:channel:root"
-    assert "UPDATE KnowledgeItem SET centroid" in summarize[0]

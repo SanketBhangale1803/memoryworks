@@ -172,17 +172,14 @@ EDGE_TYPES = [
     "SKILL_DERIVED_FROM_MEMORY",
 ]
 
-# ArcadeDB vector indexes have a fixed width. Current providers range from
-# the 96-dimensional fallback to OpenAI's 3072-dimensional embeddings.
-ACTIVATION_VECTOR_DIMENSIONS = 3072
-_VECTOR_OPTIONS = (
-    f"{{dimensions: {ACTIVATION_VECTOR_DIMENSIONS}, similarity: 'COSINE', "
-    "storeVectorsInGraph: false}"
-)
-CHUNK_VECTOR_INDEX = (
-    "CREATE INDEX IF NOT EXISTS ON KnowledgeChunk (embedding) LSM_VECTOR "
-    f"METADATA {_VECTOR_OPTIONS}"
-)
+ACTIVATION_VECTOR_FIELDS = (("KnowledgeItem", "centroid"), ("KnowledgeChunk", "embedding"))
+
+
+def vector_index_command(node_type: str, field: str, dimensions: int) -> str:
+    return (
+        f"CREATE INDEX IF NOT EXISTS ON {node_type} ({field}) LSM_VECTOR "
+        f"METADATA {{dimensions: {dimensions}, similarity: 'COSINE', storeVectorsInGraph: false}}"
+    )
 
 
 def schema_commands() -> list[str]:
@@ -214,6 +211,7 @@ def schema_commands() -> list[str]:
         "CREATE PROPERTY KnowledgeItem.source_id STRING",
         "CREATE INDEX IF NOT EXISTS ON KnowledgeItem (source_id) NOTUNIQUE",
         "CREATE PROPERTY KnowledgeChunk.embedding ARRAY_OF_FLOATS",
+        "CREATE PROPERTY KnowledgeChunk.unindexed_embedding ARRAY_OF_FLOATS",
         "CREATE PROPERTY KnowledgeChunk.embedding_dimensions INTEGER",
         "CREATE PROPERTY KnowledgeChunk.embedding_has_norm BOOLEAN",
         "CREATE PROPERTY KnowledgeChunk.activation_terms LIST OF STRING",
@@ -234,8 +232,5 @@ def schema_commands() -> list[str]:
         "CREATE INDEX IF NOT EXISTS ON KnowledgeItem (thread_key) NOTUNIQUE",
         "CREATE INDEX IF NOT EXISTS ON KnowledgeItem "
         "(project_id, centroid_dimensions, centroid_has_norm) NOTUNIQUE",
-        "CREATE INDEX IF NOT EXISTS ON KnowledgeItem (centroid) LSM_VECTOR "
-        f"METADATA {_VECTOR_OPTIONS}",
-        CHUNK_VECTOR_INDEX,
     ]
     return commands
