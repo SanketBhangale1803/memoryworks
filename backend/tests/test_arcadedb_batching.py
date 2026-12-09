@@ -569,7 +569,11 @@ def test_activation_backfill_yields_logs_and_resumes_pending_pages(monkeypatch, 
     assert not client.pending_chunks and not client.pending_items
     assert "KnowledgeChunk 1 / 1" in caplog.text and "KnowledgeItem 1 / 1" in caplog.text
     assert len(pauses) == 3
-    convert, resume, index, summarize = client.commands
+    convert, resume, index, summarize, *rebuilds = client.commands
+    # A backfill that changed rows rebuilds the activation lookup indexes.
+    assert [command[0] for command in rebuilds] == [
+        f"REBUILD INDEX `{name}`" for name in arcadedb_store.ACTIVATION_LOOKUP_INDEXES
+    ]
     assert convert[1]["s0_embedding"] == [1.0, 0.0]
     assert convert[1]["s0_activation_terms"] == ["needle"]
     assert resume[1]["s0_embedding"] is None

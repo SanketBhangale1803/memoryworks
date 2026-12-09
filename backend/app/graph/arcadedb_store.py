@@ -65,6 +65,14 @@ _PROJECT_EDGE_SOURCES: tuple[tuple[str, str], ...] = (("Project", "id"),) + tupl
 
 _CHUNK_ACTIVATION_ARRAYS = ("embedding", "unindexed_embedding", "activation_terms")
 _EMBEDDING_PROJECTION = "ifnull(embedding, unindexed_embedding) AS embedding"
+# ArcadeDB names a "BY ITEM" index without the spaces.
+ACTIVATION_LOOKUP_INDEXES = (
+    "KnowledgeChunk[project_id,embedding_dimensions,embedding_has_norm]",
+    "KnowledgeChunk[project_id,activation_termsbyitem]",
+    "KnowledgeItem[project_id,centroid_dimensions,centroid_has_norm]",
+    "KnowledgeItem[project_id,search_termsbyitem]",
+    "KnowledgeItem[project_id,context_windowsbyitem]",
+)
 _RID_RE = re.compile(r"#\d+:\d+")
 _DIMENSION_MISMATCH = re.compile(r"does not match index dimension (\d+)")
 
@@ -1142,6 +1150,7 @@ class ArcadeDBGraphStore(GraphStore):
         dimensions = self._activation_dimensions
         if dimensions is None:
             return 0
+        converted = 0
         for page in self._activation_pages(
             "KnowledgeChunk",
             f"{_EMBEDDING_PROJECTION},search_terms",
@@ -1163,6 +1172,7 @@ class ArcadeDBGraphStore(GraphStore):
                         "WHERE id=:id AND project_id=:project_id AND embedding_dimensions IS NULL",
                         {**fields, "id": chunk["id"], "project_id": chunk["project_id"]},
                     )
+            converted += len(page)
         self.client.command(vector_index_command("KnowledgeChunk", "embedding", dimensions))
         if not self._index_width_matches("KnowledgeChunk[embedding]", dimensions):
             self._activation_dimensions = None
@@ -1189,7 +1199,24 @@ class ArcadeDBGraphStore(GraphStore):
                         item["project_id"], item["id"], item.get("activation_revision")
                     )
             upgraded += len(page)
+        if converted or upgraded:
+            self._rebuild_activation_indexes()
         return upgraded
+
+    def _rebuild_activation_indexes(self) -> None:
+        """Rebuild the activation lookup indexes after a bulk backfill.
+
+        In production (ArcadeDB 26.5.1) these indexes went stale after a
+        backfill whose commits timed out: a project with 3,191 indexed chunks
+        counted 0 through the index, and an equality on the boolean key threw
+        BufferUnderflowException. A rebuild takes about a second each.
+        """
+        for name in ACTIVATION_LOOKUP_INDEXES:
+            try:
+                self.client.command(f"REBUILD INDEX `{name}`")
+            except ArcadeDBError:
+                logger.exception("ArcadeDB could not rebuild %s", name)
+        logger.info("ArcadeDB activation indexes rebuilt")
 
     def list_nodes(
         self,
