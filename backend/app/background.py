@@ -44,16 +44,29 @@ def _run_watches() -> None:
     watches.run_due()  # never "busy": watches are due on their own schedule
 
 
+def _backfill_chunks() -> None:
+    # A model upgrade can rewrite many chunks of one item. The graph batch
+    # refreshes that source's activation features once after the writes.
+    with graph.batch():
+        hcag.backfill_existing_chunks()
+
+
 def start(*, sanitize: bool = False) -> list[asyncio.Task]:
     """Start every background loop on the running event loop; returns the tasks."""
 
     async def maintenance() -> None:
         # Legacy-vector migration can touch thousands of chunks; it runs off the
         # request path so health checks and answers are available immediately.
+        backfill_activation = getattr(graph, "backfill_activation", None)
+        if backfill_activation is not None:
+            try:
+                await asyncio.to_thread(backfill_activation)
+            except Exception:
+                logger.exception("ArcadeDB activation backfill failed")
         if sanitize:
             with suppress(Exception):
                 await asyncio.to_thread(sanitize_existing_index, graph, hcag)
-        await asyncio.to_thread(hcag.backfill_existing_chunks)
+        await asyncio.to_thread(_backfill_chunks)
 
     loops: list[Awaitable[None]] = [
         maintenance(),

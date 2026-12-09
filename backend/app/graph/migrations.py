@@ -172,6 +172,15 @@ EDGE_TYPES = [
     "SKILL_DERIVED_FROM_MEMORY",
 ]
 
+ACTIVATION_VECTOR_FIELDS = (("KnowledgeItem", "centroid"), ("KnowledgeChunk", "embedding"))
+
+
+def vector_index_command(node_type: str, field: str, dimensions: int) -> str:
+    return (
+        f"CREATE INDEX IF NOT EXISTS ON {node_type} ({field}) LSM_VECTOR "
+        f"METADATA {{dimensions: {dimensions}, similarity: 'COSINE', storeVectorsInGraph: false}}"
+    )
+
 
 def schema_commands() -> list[str]:
     commands = [f"CREATE VERTEX TYPE {name} IF NOT EXISTS" for name in VERTEX_TYPES]
@@ -201,5 +210,27 @@ def schema_commands() -> list[str]:
         "CREATE INDEX IF NOT EXISTS ON KnowledgeChunk (item_id) NOTUNIQUE",
         "CREATE PROPERTY KnowledgeItem.source_id STRING",
         "CREATE INDEX IF NOT EXISTS ON KnowledgeItem (source_id) NOTUNIQUE",
+        "CREATE PROPERTY KnowledgeChunk.embedding ARRAY_OF_FLOATS",
+        "CREATE PROPERTY KnowledgeChunk.unindexed_embedding ARRAY_OF_FLOATS",
+        "CREATE PROPERTY KnowledgeChunk.embedding_dimensions INTEGER",
+        "CREATE PROPERTY KnowledgeChunk.embedding_has_norm BOOLEAN",
+        "CREATE PROPERTY KnowledgeChunk.activation_terms LIST OF STRING",
+        "CREATE INDEX IF NOT EXISTS ON KnowledgeChunk "
+        "(project_id, embedding_dimensions, embedding_has_norm) NOTUNIQUE",
+        "CREATE INDEX IF NOT EXISTS ON KnowledgeChunk (project_id, activation_terms BY ITEM) NOTUNIQUE",
+        "CREATE PROPERTY KnowledgeItem.centroid ARRAY_OF_FLOATS",
+        "CREATE PROPERTY KnowledgeItem.centroid_dimensions INTEGER",
+        "CREATE PROPERTY KnowledgeItem.centroid_has_norm BOOLEAN",
+        "CREATE PROPERTY KnowledgeItem.search_terms LIST OF STRING",
+        "CREATE PROPERTY KnowledgeItem.context_windows LIST OF STRING",
+        "CREATE PROPERTY KnowledgeItem.activation_chunk_count INTEGER",
+        "CREATE PROPERTY KnowledgeItem.activation_revision STRING",
+        "CREATE PROPERTY KnowledgeItem.activation_indexed_revision STRING",
+        "CREATE PROPERTY KnowledgeItem.thread_key STRING",
+        "CREATE INDEX IF NOT EXISTS ON KnowledgeItem (project_id, search_terms BY ITEM) NOTUNIQUE",
+        "CREATE INDEX IF NOT EXISTS ON KnowledgeItem (project_id, context_windows BY ITEM) NOTUNIQUE",
+        "CREATE INDEX IF NOT EXISTS ON KnowledgeItem (thread_key) NOTUNIQUE",
+        "CREATE INDEX IF NOT EXISTS ON KnowledgeItem "
+        "(project_id, centroid_dimensions, centroid_has_norm) NOTUNIQUE",
     ]
     return commands
