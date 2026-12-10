@@ -28,6 +28,7 @@ type WorkStep = {
 
 type WorkItem = {
   id: string;
+  project_id?: string;
   objective: string;
   status: string;
   created_at?: string;
@@ -84,9 +85,17 @@ export default function MemoryWorkPage() {
   }, []);
 
   useEffect(() => {
-    api<Project[]>("/api/projects").then(items => {
+    Promise.all([
+      api<Project[]>("/api/projects"),
+      api<WorkItem[]>("/api/work?limit=1").catch(() => [] as WorkItem[]),
+    ]).then(([items, latestWork]) => {
       setProjects(items);
-      if (items[0]) setProjectId(items[0].id);
+      const remembered = window.localStorage.getItem("mw.work.project");
+      const recent = latestWork[0]?.project_id;
+      const nextProject = items.find(project => project.id === remembered)
+        || items.find(project => project.id === recent)
+        || items[0];
+      if (nextProject) setProjectId(nextProject.id);
     }).catch(exc => reportApiFailure(exc, setError));
   }, []);
 
@@ -188,7 +197,10 @@ export default function MemoryWorkPage() {
     eyebrow="Company memory → useful work"
     title="Memory Work"
     description="Give MemoryWorks an outcome. It activates source-backed context, prepares the result, and executes only the connector action you explicitly approve."
-    action={projects.length ? <select aria-label="Active project" value={projectId} onChange={event => setProjectId(event.target.value)}>{projects.map(project => <option key={project.id} value={project.id}>{project.name}</option>)}</select> : undefined}
+    action={projects.length ? <select aria-label="Active project" value={projectId} onChange={event => {
+      setProjectId(event.target.value);
+      window.localStorage.setItem("mw.work.project", event.target.value);
+    }}>{projects.map(project => <option key={project.id} value={project.id}>{project.name}</option>)}</select> : undefined}
   >
     {error && <div className="notice error">{error}</div>}
 

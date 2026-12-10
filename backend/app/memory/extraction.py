@@ -100,6 +100,39 @@ PRESENT_FACT_RE = re.compile(
     r"^(?:we|(?:our|the)\s+[\w-]+(?:\s+[\w-]+){0,4})\s+(?:use|run|store|retain)s?\s+\S",
     re.I,
 )
+# A policy is a norm, not a description. "Required" and "must" also appear in
+# ordinary prose ("the gate is required reading", "this commit added a check
+# that tests must pass"), so the modal has to constrain an actor or an action.
+POLICY_MUST_RE = re.compile(r"\bmust\s+(?!for\b|as\b)(?:not\s+)?[a-z][\w-]*", re.I)
+POLICY_MAY_NOT_RE = re.compile(r"\bmay\s+not\s+[a-z][\w-]*", re.I)
+POLICY_REQUIRED_TO_RE = re.compile(
+    r"\b((?:[a-z][\w-]*\s+){0,4})(?:is|are)\s+required\s+to\s+[a-z]", re.I
+)
+POLICY_ALLOWED_RE = re.compile(
+    r"\bprohibited\b|\bonly\s+allowed\b|\ballowed\s+only\b"
+    r"|\bonly\b[^.!?]{0,60}\b(?:is|are)\s+allowed\b",
+    re.I,
+)
+# People, roles, teams, and system components can carry an obligation. Tests
+# and other artifacts are described by requirements, not subject to them.
+POLICY_ACTOR_RE = re.compile(
+    r"\b(?:agents?|admins?|administrators?|applications?|apps?|approvers?|"
+    r"builds?|callers?|clients?|components?|connectors?|contributors?|"
+    r"developers?|employees?|engineers?|maintainers?|managers?|members?|"
+    r"operators?|owners?|people|personnel|reviewers?|services?|staff|"
+    r"systems?|teams?|users?|workers?)\b",
+    re.I,
+)
+# Narration names who did the change ("this commit adds", "we added"). Bare
+# verbs are not enough: "Changes to billing must be approved" and "Docs must
+# be updated" are policies.
+POLICY_NARRATION_RE = re.compile(
+    r"^(?:this|the)\s+(?:commit|pr|pull\s+request|patch|release)\b"
+    r"|\b(?:we|it|this|that|i)\s+(?:now\s+|also\s+)?(?:added|adds|introduced|introduces|"
+    r"updated|changed|removed|fixed|replaced|migrated)\b"
+    r"|\b(?:was|were)\s+\w+ed\b",
+    re.I,
+)
 
 
 def extract_atomic_memories(
@@ -436,7 +469,7 @@ def _prose_candidates(content: str) -> list[MemoryCandidate]:
             kind, confidence = "policy", 0.9
         elif re.search(r"\b(decided|decision|we will|should|must use|use .+ instead)\b", lower):
             kind, confidence = "decision", 0.92
-        elif re.search(r"\b(must|required|prohibited|only allowed|may not)\b", lower):
+        elif _is_normative_policy(statement):
             kind, confidence = "policy", 0.9
         elif re.search(r"\b(owner|owns|owned by|maintained by|responsible for)\b", lower):
             kind, confidence = "ownership", 0.9
@@ -462,6 +495,18 @@ def _prose_candidates(content: str) -> list[MemoryCandidate]:
         if kind:
             output.append((kind, _subject(text), text, confidence))
     return output
+
+
+def _is_normative_policy(text: str) -> bool:
+    """True only when the modal constrains an actor or action, not narration."""
+    if POLICY_NARRATION_RE.search(text):
+        return False
+    if POLICY_MUST_RE.search(text) or POLICY_MAY_NOT_RE.search(text):
+        return True
+    if POLICY_ALLOWED_RE.search(text):
+        return True
+    required_to = POLICY_REQUIRED_TO_RE.search(text)
+    return bool(required_to and POLICY_ACTOR_RE.search(required_to.group(1)))
 
 
 def _is_assertion(text: str, *, labeled: bool = False) -> bool:

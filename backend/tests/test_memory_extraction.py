@@ -69,6 +69,38 @@ def test_ingestion_promotes_clear_pasted_statements(graph, kind, content):
 
 
 @pytest.mark.parametrize(
+    ("kind", "content"),
+    [
+        ("policy", "Deploys must be approved by an owner."),
+        ("policy", "Secrets may not be committed."),
+        ("policy", "Agents are prohibited from pushing to main."),
+        # Nouns that look like narration verbs do not hide a policy.
+        ("policy", "Changes to billing must be approved by an owner."),
+        ("policy", "Docs must be updated when the public API changes."),
+        ("policy", "Fixes must include a regression test."),
+        ("fact", "The admission gate is required reading for new connectors."),
+        ("fact", "Tests are required to pass in CI, which runs on every push."),
+        (
+            "fact",
+            "This commit added a rule that the admission gate is required reading "
+            "for new connectors.",
+        ),
+    ],
+)
+def test_policy_extraction_requires_normative_language(kind, content):
+    candidates = extract_atomic_memories("Pasted knowledge", content, "doc", {})
+
+    assert [candidate[0] for candidate in candidates] == [kind]
+
+
+def test_narrated_change_is_not_a_policy():
+    content = "We added a check that deploys must wait for the backup."
+    candidates = extract_atomic_memories("Commit message", content, "doc", {})
+
+    assert "policy" not in [candidate[0] for candidate in candidates]
+
+
+@pytest.mark.parametrize(
     "content",
     [
         "Decision: TBD.",
