@@ -18,7 +18,7 @@ from uuid import uuid4
 from app.core import activity
 from app.core.config import settings
 
-from .arcade_client import ArcadeClient, ArcadeDBError
+from .arcade_client import ArcadeClient, ArcadeDBError, ArcadeDBUnavailable
 from .base import WINDOW_BOOST, GraphEvidence, GraphStore, decode_terms
 from .graph_ranker import _tokens, rank_prepared, rank_records
 from .migrations import ACTIVATION_VECTOR_FIELDS, schema_commands, vector_index_command
@@ -110,6 +110,10 @@ ACTIVATION_LOOKUP_INDEXES = (
     "KnowledgeItem[project_id,context_windowsbyitem]",
 )
 _RID_RE = re.compile(r"#\d+:\d+")
+# ArcadeDB 26.5.1 errors from a stale activation lookup index. On 2026-12-10
+# every chunk delete in production failed with NegativeArraySizeException until
+# the boolean-key embedding index was rebuilt.
+_STALE_INDEX_ERRORS = ("NegativeArraySizeException", "BufferUnderflowException")
 _DIMENSION_MISMATCH = re.compile(r"does not match index dimension (\d+)")
 
 
@@ -482,7 +486,7 @@ class ArcadeDBGraphStore(GraphStore):
             )
             chunks = int((counted[0] if counted else {}).get("n") or 0)
             if chunks <= self.INLINE_DELETE_CHUNKS:
-                self.client.command(
+                self._delete_repairing_indexes(
                     "DELETE FROM KnowledgeChunk WHERE project_id=:project_id AND item_id=:item_id",
                     params,
                 )
@@ -1298,6 +1302,19 @@ class ArcadeDBGraphStore(GraphStore):
                 logger.exception("ArcadeDB could not rebuild %s", name)
         logger.info("ArcadeDB activation indexes rebuilt")
 
+    def _delete_repairing_indexes(self, command: str, params: dict | None = None) -> None:
+        """Run a chunk delete; on a stale-index error, rebuild the indexes and retry once."""
+        try:
+            self.client.command(command, params)
+        except ArcadeDBError as exc:
+            if isinstance(exc, ArcadeDBUnavailable) or not any(
+                marker in str(exc) for marker in _STALE_INDEX_ERRORS
+            ):
+                raise
+            logger.warning("ArcadeDB chunk delete hit a stale index; rebuilding: %s", exc)
+            self._rebuild_activation_indexes()
+            self.client.command(command, params)
+
     def collect_removed_chunks(self) -> int:
         """Free the chunks of deleted sources in small batches; returns chunks freed."""
         from app.core.database import connect, rows
@@ -1322,7 +1339,7 @@ class ArcadeDBGraphStore(GraphStore):
                     break
                 if not all(_RID_RE.fullmatch(rid) for rid in rids):
                     raise ArcadeDBError("unexpected record id in chunk delete batch")
-                self.client.command(f"DELETE FROM [{','.join(rids)}]")
+                self._delete_repairing_indexes(f"DELETE FROM [{','.join(rids)}]")
                 freed += len(rids)
                 logger.info(
                     "ArcadeDB freed %d chunks of removed item %s", len(rids), pending["item_id"]

@@ -637,6 +637,49 @@ def test_small_source_is_deleted_inline(graph):
     assert arcadedb_store._removed_items("p") == set()
 
 
+def test_chunk_delete_rebuilds_stale_indexes_and_retries(graph):
+    """A stale boolean-key index made every chunk delete fail in production."""
+
+    class StaleIndexClient(FakeClient):
+        failed = False
+
+        def command(self, command, params=None, language="sql"):
+            if command.startswith("DELETE FROM KnowledgeChunk") and not self.failed:
+                self.failed = True
+                raise ArcadeDBError(
+                    'ArcadeDB 500: {"exception":"java.lang.NegativeArraySizeException"}'
+                )
+            return super().command(command, params, language)
+
+    client = StaleIndexClient(
+        {"SELECT id FROM KnowledgeItem": [{"id": "item_small"}], "count(*)": [{"n": 3}]}
+    )
+    store = _activation_store(client)
+    store.delete_source_knowledge("p", "doc:small", "doc")
+
+    sent = [command for command, _, _ in client.commands]
+    rebuilds = [command for command in sent if command.startswith("REBUILD INDEX")]
+    assert len(rebuilds) == len(arcadedb_store.ACTIVATION_LOOKUP_INDEXES)
+    assert sent.index(rebuilds[-1]) < next(
+        i for i, command in enumerate(sent) if command.startswith("DELETE FROM KnowledgeChunk")
+    )
+
+
+def test_unrelated_delete_errors_are_not_retried(graph):
+    class BrokenClient(FakeClient):
+        def command(self, command, params=None, language="sql"):
+            if command.startswith("DELETE FROM KnowledgeChunk"):
+                raise ArcadeDBError("ArcadeDB 500: syntax error")
+            return super().command(command, params, language)
+
+    client = BrokenClient(
+        {"SELECT id FROM KnowledgeItem": [{"id": "item_small"}], "count(*)": [{"n": 3}]}
+    )
+    with pytest.raises(ArcadeDBError):
+        _activation_store(client).delete_source_knowledge("p", "doc:small", "doc")
+    assert not any(command.startswith("REBUILD INDEX") for command, _, _ in client.commands)
+
+
 def test_activation_on_never_builds_a_whole_project_index(monkeypatch):
     from app.graph import activation
 
