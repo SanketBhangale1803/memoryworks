@@ -209,11 +209,17 @@ def retrieve(
     rerank: bool = True,
     route_window: str = "",
     project_version: str = "",
+    activated: tuple[list[dict[str, Any]], ActivationTrace] | None = None,
 ) -> tuple[list[GraphEvidence], ActivationTrace]:
-    """Rank the activated candidates with the same ranker the full load uses."""
+    """Rank the activated candidates with the same ranker the full load uses.
+
+    ``activated`` reuses one activation for every rewrite of a question: a
+    rewrite only changes the ranking, and activating per rewrite (3-4 per
+    question) timed out the answer's 15 s retrieval lane in production.
+    """
     from .graph_ranker import rank_records
 
-    records, trace = activate(
+    records, trace = activated or activate(
         store,
         project_id,
         query,

@@ -177,6 +177,7 @@ class HCAGAdapter:
         *,
         rerank: bool,
         shadow: bool,
+        activated: tuple[list[dict[str, Any]], Any] | None = None,
     ) -> list[GraphEvidence]:
         """One retrieval, by full project load or by HCAG activation (HCAG_ACTIVATION)."""
         from app.graph import activation
@@ -192,6 +193,7 @@ class HCAGAdapter:
                 rerank=rerank,
                 route_window=route_window,
                 project_version=str(project_version(project_id)),
+                activated=activated,
             )
             return ranked
         full = self.graph.retrieve_context(project_id, query, service_name, limit=18, rerank=rerank)
@@ -352,6 +354,20 @@ class HCAGAdapter:
         merged: dict[str, GraphEvidence] = {}
         matches: dict[str, list[str]] = {}
         mode = (settings.hcag_activation or "off").casefold()
+        activated = None
+        if mode == "on":
+            from app.graph import activation
+            from app.graph.project_index import project_version
+
+            # Activate once, from the question as asked; each rewrite re-ranks
+            # the same candidates.
+            activated = activation.activate(
+                self.graph,
+                project_id,
+                route.resolved_query or query,
+                route_window=route.context_window,
+                project_version=str(project_version(project_id)),
+            )
         for query_index, retrieval_query in enumerate(plan.retrieval_queries):
             weight = 1.0 if query_index == 0 else 0.9
             retrieved = self._retrieve(
@@ -364,6 +380,7 @@ class HCAGAdapter:
                 # rewrite too cost ~7s apiece and timed out workspace answers.
                 rerank=query_index == 0,
                 shadow=query_index == 0,
+                activated=activated,
             )
             for rank, item in enumerate(retrieved):
                 weighted_score = float(item.score or 0) * weight + max(0.0, 4.0 - rank * 0.15)
