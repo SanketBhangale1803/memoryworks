@@ -973,10 +973,9 @@ class ArcadeDBGraphStore(GraphStore):
         limit: int = 12,
     ) -> list[GraphEvidence]:
         if _activation_on():
-            # The traversal graph is built over the whole project's chunks. Until it
-            # is rebuilt over activated nodes (Phase B), this lane stays empty
-            # rather than undo activation.
-            return []
+            from .activated_traversal import traverse_activated
+
+            return traverse_activated(self, project_id, query, max_hops=max_hops, limit=limit)
         prepared = self._prepared(project_id)
         built = False
         with prepared.graph_lock:
