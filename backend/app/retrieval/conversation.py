@@ -91,6 +91,12 @@ COMPANY_MARKERS = (
     "sprint",
     "who owns",
     "who is responsible",
+    # "What has DeepSeek been working on?" asks about work done here, even when
+    # the subject is also a famous name the model knows.
+    "working on",
+    "worked on",
+    "been doing",
+    "assigned to",
     "changelog",
     "release note",
 )
@@ -160,6 +166,30 @@ def is_company_question(query: str) -> bool:
     if any(marker in f"{lowered} " for marker in COMPANY_MARKERS):
         return True
     return bool(COMPANY_TOKEN_RE.search(query))
+
+
+_STOPWORDS = frozenset(
+    "a an and are as at be been by can do does for from has have how i in is it its "
+    "me my of on or show tell that the their them this to was we what when where "
+    "which who why will with you your about been doing working worked".split()
+)
+
+
+def evidence_names_subject(query: str, evidence_texts: list[str]) -> bool:
+    """True when retrieved company sources mention a distinctive query term.
+
+    A subject that company memory already talks about makes the question a
+    company question, even if the evidence was too thin to answer it.
+    """
+    terms = {
+        word
+        for word in re.findall(r"[a-z0-9][a-z0-9_-]{2,}", _normalize(query))
+        if word not in _STOPWORDS
+    }
+    if not terms:
+        return False
+    corpus = " ".join(evidence_texts).casefold()
+    return any(re.search(rf"\b{re.escape(term)}\b", corpus) for term in terms)
 
 
 def general_knowledge_answer(

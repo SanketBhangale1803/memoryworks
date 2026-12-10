@@ -5,7 +5,11 @@ from app.graph.base import GraphEvidence
 from app.hcag_adapter import HCAGAdapter
 from app.ingestion import IngestionService
 from app.retrieval import RetrievalService
-from app.retrieval.conversation import assistant_reply, is_company_question
+from app.retrieval.conversation import (
+    assistant_reply,
+    evidence_names_subject,
+    is_company_question,
+)
 from app.retrieval.deliberation import deliberate
 from app.retrieval.handoff import build_handoff
 
@@ -57,6 +61,15 @@ def test_company_questions_never_fall_back_to_general_knowledge():
 
     assert not is_company_question("what is a race condition?")
     assert not is_company_question("explain the CAP theorem")
+    # A worker's activity is company work, even when the name is world-famous.
+    assert is_company_question("Show me what deepseek has been working on")
+
+
+def test_subject_named_in_company_sources_is_a_company_question():
+    sources = ["[DeepSeek] edits the working tree on main and never commits."]
+    assert evidence_names_subject("tell me about deepseek", sources)
+    assert not evidence_names_subject("what is the CAP theorem", sources)
+    assert not evidence_names_subject("what is it", sources)
 
 
 def test_general_knowledge_answers_when_company_memory_is_empty(graph, monkeypatch):

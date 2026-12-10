@@ -38,7 +38,12 @@ from . import continuity
 from .capabilities import capability_reply
 from .clarify import clarification, clarification_answer
 from .commits import CommitFetcher, commit_answer, commit_evidence, commit_references, find_commit
-from .conversation import assistant_reply, general_knowledge_answer, is_company_question
+from .conversation import (
+    assistant_reply,
+    evidence_names_subject,
+    general_knowledge_answer,
+    is_company_question,
+)
 from .deliberation import deliberate
 from .handoff import build_handoff
 from .hypotheses import extract_hypotheses
@@ -417,6 +422,7 @@ class RetrievalService:
             not grounded["sufficient"]
             and settings.org_memory_general_knowledge_enabled
             and not is_company_question(query)
+            and not evidence_names_subject(query, [item.text for item in evidence])
         ):
             step("Not in company memory — answering from general knowledge")
             general = general_knowledge_answer(query, model_provider=model_provider)
@@ -597,6 +603,15 @@ class RetrievalService:
             }
         )
         result["updates"] = memory_service.relationships(project_id, "UPDATES", allowed_team_ids)
+        # Report only the disagreements behind this answer, not every conflict in
+        # the project: a general-knowledge answer has none.
+        answer_memory_ids = {memory["id"] for memory in selected_memories}
+        result["conflicts"] = [
+            item
+            for item in result["conflicts"]
+            if item.get("from_memory_id") in answer_memory_ids
+            or item.get("to_memory_id") in answer_memory_ids
+        ]
         if grounded.get("memory_layer") == "belief_ledger":
             belief_store = BeliefStore(self.hcag.graph)
             result["updates"] = belief_store.relationships(project_id, "UPDATES")
