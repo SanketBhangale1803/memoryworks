@@ -28,7 +28,10 @@ from .base import GraphEvidence, GraphStore
 
 logger = logging.getLogger(__name__)
 
-SOURCE_LIMIT = 30
+# Replaying 57 logged production questions (2026-12-10): 30 sources agreed with
+# the full load's top 10 on 95.5%, 60 on 98.2%; what 60 still misses is noise
+# that long agent briefs pull in (archived plans, unrelated tests).
+SOURCE_LIMIT = 60
 NEIGHBOUR_LIMIT = 10
 RECALL_LIMIT = 50
 PROJECT_WINDOW = "company_memory.project_memory"
