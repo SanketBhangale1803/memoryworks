@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import re
 import warnings
@@ -316,10 +317,112 @@ def record_orgmemory_outcome(
     )
 
 
+COMPACT_ASK_BYTES = 16 * 1024
+COMPACT_ASK_EVIDENCE_CHARS = 400
+COMPACT_ASK_MEMORY_LIMIT = 15
+COMPACT_ASK_MEMORY_CHARS = 300
+# Tried in order when a large answer would still exceed the budget. A citation's
+# title, URL, and source id never shrink, so every evidence item stays openable.
+_COMPACT_ASK_SHRINK_STEPS = (
+    (COMPACT_ASK_EVIDENCE_CHARS, COMPACT_ASK_MEMORY_CHARS),
+    (320, 240),
+    (240, 200),
+    (160, 160),
+    (100, 120),
+    (60, 80),
+    (0, 0),
+)
+
+
+def _compact_ask(result: dict[str, Any]) -> dict[str, Any]:
+    """Fit an ask answer into an agent context window without losing a citation.
+
+    The answer, confidence, trust level, and every evidence citation survive;
+    snippets and memory statements shrink first. The retrieval trace, full chunk
+    text, and duplicated relationship detail stay behind ``detail="full"``.
+    """
+
+    def clip(text: Any, limit: int) -> str:
+        value = " ".join(str(text or "").split())
+        if limit <= 0:
+            return ""
+        if len(value) <= limit:
+            return value
+        return value[: limit - 1].rstrip() + "…"
+
+    def size(value: Any) -> int:
+        # FastMCP renders a tool result as indented JSON, so measure the same
+        # shape the agent receives rather than a compact serialisation.
+        return len(json.dumps(value, indent=2, ensure_ascii=False, default=str).encode("utf-8"))
+
+    evidence = [item for item in result.get("evidence") or [] if isinstance(item, dict)]
+    units = [unit for unit in result.get("memory_units") or [] if isinstance(unit, dict)]
+    trust = result.get("trust_score")
+    trust = trust if isinstance(trust, dict) else {}
+    snippets = [
+        " ".join(str(item.get("snippet") or item.get("exact_chunk") or "").split())
+        for item in evidence
+    ]
+    statements = [" ".join(str(unit.get("content") or "").split()) for unit in units]
+    citations = []
+    for item in evidence:
+        score = item.get("relevance")
+        if score is None:
+            score = item.get("confidence", item.get("score", 0))
+        citations.append(
+            {
+                "source_title": item.get("source_title") or item.get("title") or "",
+                "source_url": item.get("source_url") or "",
+                "source_id": item.get("source_id") or "",
+                "snippet": "",
+                "score": score,
+            }
+        )
+    compact = {
+        "answer": str(result.get("answer") or ""),
+        "answer_sufficient": bool(result.get("answer_sufficient")),
+        "confidence": result.get("confidence", 0),
+        "trust_score": {"level": trust.get("level", "none")},
+        # Lets a follow-up or an outcome report name the exact context used.
+        "context_envelope_id": str((result.get("context_envelope") or {}).get("id") or ""),
+        "evidence": citations,
+        "memory_units": [
+            {
+                "id": unit.get("id", ""),
+                "type": unit.get("type") or unit.get("memory_type") or "",
+                "content": "",
+                "confidence": unit.get("confidence", 0),
+            }
+            for unit in units[:COMPACT_ASK_MEMORY_LIMIT]
+        ],
+        "evidence_count": len(evidence),
+        "memory_units_count": len(units),
+        "memory_units_dropped": max(0, len(units) - COMPACT_ASK_MEMORY_LIMIT),
+    }
+    for evidence_chars, memory_chars in _COMPACT_ASK_SHRINK_STEPS:
+        for position, item in enumerate(compact["evidence"]):
+            item["snippet"] = clip(snippets[position], evidence_chars)
+        for position, unit in enumerate(compact["memory_units"]):
+            unit["content"] = clip(statements[position], memory_chars)
+        if size(compact) <= COMPACT_ASK_BYTES:
+            return compact
+    # Only a pathological answer reaches this: citations stay, memories shrink further.
+    compact["memory_units"] = compact["memory_units"][:5]
+    compact["memory_units_dropped"] = len(units) - len(compact["memory_units"])
+    return compact
+
+
 @mcp.tool(annotations=READ_ONLY, meta={"orgmemory/toolKind": "read"})
-def orgmemory_ask(project_id: str, query: str) -> dict:
-    """Ask with current company memory; returns memory units, evidence, and retrieval trace."""
-    return call("POST", "/api/ask", {"project_id": project_id, "query": f"@orgmemory {query}"})
+def orgmemory_ask(project_id: str, query: str, detail: str = "compact") -> dict:
+    """Ask with current company memory; compact by default, ``detail="full"`` for everything.
+
+    Compact keeps the full answer, confidence, trust level, and every citation's
+    title, URL, and source ID, with up to fifteen memory statements.
+    """
+    if detail not in {"compact", "full"}:
+        raise ValueError("detail must be 'compact' or 'full'")
+    result = call("POST", "/api/ask", {"project_id": project_id, "query": f"@orgmemory {query}"})
+    return _compact_ask(result) if detail == "compact" else result
 
 
 @mcp.tool(annotations=READ_ONLY, meta={"orgmemory/toolKind": "read"})
