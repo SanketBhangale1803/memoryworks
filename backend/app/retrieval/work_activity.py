@@ -174,7 +174,12 @@ def work_activity_grounding(
                     chunk_id=f"outcome:{outcome['id']}",
                     text=f"Task: {_clip(outcome['task'])}\n{text}",
                     source_type="work_outcome",
-                    source_title=f"Outcome reported by {outcome.get('actor') or 'a worker'}",
+                    # Each outcome needs its own title: citations without a URL are
+                    # grouped by title, which folded four outcomes into one.
+                    source_title=(
+                        f"Outcome {outcome['observed_at'][:10]}: "
+                        f"{_clip(outcome.get('action_type') or outcome['task'])[:80]}"
+                    ),
                     source_url=(
                         outcome["target"]
                         if str(outcome.get("target") or "").startswith("https://")

@@ -84,6 +84,8 @@ def test_worker_activity_lists_tagged_work_and_outcomes(graph):
     assert "14 tests passed" in grounded["answer"]
     assert {item.source_type for item in evidence} == {"memory_work", "work_outcome"}
     assert set(grounded["supporting_chunk_ids"]) == {item.chunk_id for item in evidence}
+    titles = [item.source_title for item in evidence]
+    assert len(titles) == len(set(titles))
 
 
 def test_topic_progress_is_not_hijacked_by_the_work_ledger(graph):
