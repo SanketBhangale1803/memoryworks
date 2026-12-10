@@ -355,3 +355,98 @@ def test_hard_wrapped_sentences_are_extracted_whole():
         t == "first item that wraps onto a second line and must stay one item." for t in texts
     )
     assert not any("deploy must run from the server" in t for t in texts)
+
+
+DOCSTRING_MODULE = '''
+class AdmissionController:
+    """Decide whether one source may enter the workspace's memory."""
+
+    def admit(self, source):
+        """Decide whether one source may enter the workspace's memory."""
+
+async def refresh_index(path):
+    """Reload the index after a repository refresh."""
+
+def reconcile_versions(stored, incoming):
+    """Keep the stored version when an import is rejected."""
+'''
+
+
+def test_python_docstrings_become_readable_facts():
+    candidates = extract_atomic_memories(
+        "admission.py",
+        DOCSTRING_MODULE,
+        "repo_file",
+        {"path": "backend/app/admission.py"},
+    )
+
+    assert [(subject, content) for _, subject, content, _ in candidates] == [
+        (
+            "admission.py:admissioncontroller",
+            "Class `AdmissionController` (backend/app/admission.py): "
+            "Decide whether one source may enter the workspace's memory.",
+        ),
+        (
+            "admission.py:admissioncontroller.admit",
+            "Method `AdmissionController.admit` (backend/app/admission.py): "
+            "Decide whether one source may enter the workspace's memory.",
+        ),
+        (
+            "admission.py:refresh_index",
+            "Function `refresh_index` (backend/app/admission.py): "
+            "Reload the index after a repository refresh.",
+        ),
+        (
+            "admission.py:reconcile_versions",
+            "Function `reconcile_versions` (backend/app/admission.py): "
+            "Keep the stored version when an import is rejected.",
+        ),
+    ]
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "backend/tests/test_admission.py",
+        "backend/tests/helpers.py",
+        "backend/app/test_gate.py",
+        "backend/app/gate_test.py",
+    ],
+)
+def test_docstrings_in_test_files_are_skipped(path):
+    source = '''
+def test_a_rejected_file_keeps_its_old_version():
+    """Refresh path: the gate runs before the stored version is deleted."""
+'''
+
+    assert extract_atomic_memories("test_admission.py", source, "repo_file", {"path": path}) == []
+
+
+def test_docstrings_that_only_restate_the_name_are_skipped():
+    source = '''
+class AdmissionController:
+    """The admission controller."""
+'''
+
+    assert (
+        extract_atomic_memories(
+            "admission.py", source, "repo_file", {"path": "backend/app/admission.py"}
+        )
+        == []
+    )
+
+
+def test_python_docstring_subjects_keep_the_existing_symbol_format():
+    candidates = extract_atomic_memories(
+        "admission.py",
+        DOCSTRING_MODULE,
+        "repo_file",
+        {"path": "backend/app/admission.py"},
+    )
+
+    assert [subject for _, subject, _, _ in candidates] == [
+        "admission.py:admissioncontroller",
+        "admission.py:admissioncontroller.admit",
+        "admission.py:refresh_index",
+        "admission.py:reconcile_versions",
+    ]

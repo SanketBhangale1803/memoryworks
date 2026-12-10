@@ -376,31 +376,59 @@ def _code_candidates(path: str, content: str) -> list[MemoryCandidate]:
     return output
 
 
+def _is_test_path(path: str) -> bool:
+    """True for test files, whose docstrings describe the tests, not the system."""
+    parts = Path(path).parts
+    name = parts[-1].casefold() if parts else ""
+    return "tests" in parts[:-1] or name.startswith("test_") or name.endswith("_test.py")
+
+
+def _restates_name(first: str, name: str) -> bool:
+    """True when a docstring only repeats the symbol name, e.g. "The decision."."""
+    words = re.sub(r"[^a-z0-9]+", " ", first.casefold()).strip()
+    words = re.sub(r"^(?:the|a|an)\s+", "", words)
+    compact = words.replace(" ", "")
+    targets = {name.casefold(), name.rsplit(".", 1)[-1].casefold()}
+    return any(compact == target.replace(" ", "") for target in targets)
+
+
 def _python_docstrings(path: str, content: str) -> list[MemoryCandidate]:
+    if _is_test_path(path):
+        return []
     try:
         tree = ast.parse(content)
     except SyntaxError:
         return []
     output: list[MemoryCandidate] = []
+
+    def emit(node: ast.AST, kind: str, name: str) -> None:
+        doc = ast.get_docstring(node, clean=True)
+        if not doc:
+            return
+        first = " ".join(doc.split()).split(". ", 1)[0].rstrip(".")
+        if not 18 <= len(first) <= 300 or _looks_like_code(first) or _restates_name(first, name):
+            return
+        output.append(
+            (
+                "fact",
+                f"{Path(path).name}:{name}".casefold(),
+                f"{kind} `{name}` ({path}): {first}.",
+                0.86,
+            )
+        )
+
     module_doc = ast.get_docstring(tree, clean=True)
     if module_doc:
         for candidate in _prose_candidates(module_doc):
             output.append((candidate[0], candidate[1], candidate[2], min(candidate[3], 0.9)))
     for node in tree.body:
-        if isinstance(node, ast.ClassDef | ast.FunctionDef | ast.AsyncFunctionDef):
-            doc = ast.get_docstring(node, clean=True)
-            if not doc:
-                continue
-            first = " ".join(doc.split()).split(". ", 1)[0].rstrip(".")
-            if 18 <= len(first) <= 300 and not _looks_like_code(first):
-                output.append(
-                    (
-                        "fact",
-                        f"{Path(path).name}:{node.name}".casefold(),
-                        f"{node.name} in {path} {first[0].lower() + first[1:]}.",
-                        0.86,
-                    )
-                )
+        if isinstance(node, ast.ClassDef):
+            emit(node, "Class", node.name)
+            for child in node.body:
+                if isinstance(child, ast.FunctionDef | ast.AsyncFunctionDef):
+                    emit(child, "Method", f"{node.name}.{child.name}")
+        elif isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
+            emit(node, "Function", node.name)
     return output
 
 
