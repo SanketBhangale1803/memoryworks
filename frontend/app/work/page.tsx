@@ -6,6 +6,7 @@ import MarkdownAnswer from "@/components/MarkdownAnswer";
 import Page from "@/components/Page";
 import { api, formatDate, reportApiFailure } from "@/lib/api";
 import type { Project, SlackChannel } from "@/lib/types";
+import { safeExternalHref } from "@/lib/safeUrl";
 
 type WorkEvidence = {
   source_id?: string;
@@ -218,7 +219,7 @@ export default function MemoryWorkPage() {
             {resolving ? <><span className="button-spinner"/> Posting to Slack…</> : <>{approvalStep.status === "failed" ? "Retry posting" : approvalStep.status === "approved" ? "Post approved message" : "Approve & post"}{selectedChannel ? ` to #${selectedChannel.name}` : ""} <span>→</span></>}
           </button>}
           {approvalStep?.status === "pending_approval" && <button className="button work-draft-button" disabled={resolving !== ""} onClick={() => resolve(approvalStep.id, false)}>Keep as draft</button>}
-          {postedUrl && <a className="button work-create-button" href={postedUrl} target="_blank" rel="noreferrer">Open Slack message ↗</a>}
+          {postedUrl && <a className="button work-create-button" href={safeExternalHref(postedUrl)} target="_blank" rel="noreferrer">Open Slack message ↗</a>}
           <button className="text-button work-new-outcome" onClick={startAnother}>{slackStep.status === "completed" ? "Create another update" : "Start over"}</button>
         </div>
       </div>
@@ -259,7 +260,7 @@ export default function MemoryWorkPage() {
         <aside className="work-sidebar">
           <section className="panel work-evidence-panel">
             <div className="panel-head"><div><span className="panel-label">Citations</span><h2>Sources used</h2></div></div>
-            <div className="panel-body">{evidence.length ? evidence.slice(0, 8).map((item, index) => <a key={`${item.source_id}-${index}`} href={item.source_url || "#"} target={item.source_url ? "_blank" : undefined} rel="noreferrer"><span>{index + 1}</span><div><strong>{item.source_title || item.title || "Company source"}</strong><small>{Math.round((item.relevance ?? item.confidence ?? item.score ?? 0) * 100)}% retrieval match</small></div></a>) : <p className="muted">No evidence attached.</p>}</div>
+            <div className="panel-body">{evidence.length ? evidence.slice(0, 8).map((item, index) => <a key={`${item.source_id}-${index}`} href={safeExternalHref(item.source_url) || "#"} target={item.source_url ? "_blank" : undefined} rel="noreferrer"><span>{index + 1}</span><div><strong>{item.source_title || item.title || "Company source"}</strong><small>{Math.round((item.relevance ?? item.confidence ?? item.score ?? 0) * 100)}% retrieval match</small></div></a>) : <p className="muted">No evidence attached.</p>}</div>
           </section>
         </aside>
       </div>}

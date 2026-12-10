@@ -563,6 +563,9 @@ class ArcadeDBGraphStore(GraphStore):
     def link(self, edge_type: str, from_type: str, from_id: str, to_type: str, to_id: str) -> None:
         if edge_type not in EDGE_TYPES:
             raise ValueError(f"Unsupported graph edge type: {edge_type}")
+        # Both type names are spliced into the SQL text, so they must be known types.
+        if from_type not in VERTEX_TYPES or to_type not in VERTEX_TYPES:
+            raise ValueError(f"Unsupported graph node type: {from_type} -> {to_type}")
         edge_key = f"{edge_type}:{from_id}:{to_id}"
         pending = getattr(self._local, "batch", None)
         if pending is not None:

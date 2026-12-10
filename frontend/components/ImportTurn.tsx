@@ -4,6 +4,7 @@ import Link from "next/link";
 import { useEffect } from "react";
 import { API, api, errorMessage, isUnauthorized, sendToSignIn } from "@/lib/api";
 import type { ConnectorSyncJob } from "@/lib/types";
+import { safeExternalHref } from "@/lib/safeUrl";
 
 type IngestJobRecord = {
   status: string;
@@ -101,7 +102,7 @@ export function ImportTurn({
         <ul className="ws-import-files">
           {files.slice(0, SHOWN_FILES).map((file) => (
             <li key={file.id} className={failed.has(file.id) ? "failed" : ""}>
-              {file.url ? <a href={file.url} target="_blank" rel="noreferrer">{file.name}</a> : file.name}
+              {file.url ? <a href={safeExternalHref(file.url)} target="_blank" rel="noreferrer">{file.name}</a> : file.name}
               {failed.has(file.id) && <small> · couldn’t be read</small>}
             </li>
           ))}

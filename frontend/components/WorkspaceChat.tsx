@@ -33,6 +33,7 @@ import { orgApi, type OrgAgentSession, type OrgPlan } from "@/lib/orgTools";
 import { newThreadId, threads, titleFrom, useThreads, type ThreadMode } from "@/lib/threads";
 import type { AuthUser, Connector, EvidencePanelState, IngestJob } from "@/lib/types";
 import type { MemoryWorksUnit } from "@/lib/webmcp";
+import { safeExternalHref } from "@/lib/safeUrl";
 
 /* The one window.
  *
@@ -1065,7 +1066,7 @@ function RunCard({ run }: { run: Run }) {
       </dl>
       {run.diff_stat && <pre>{run.diff_stat}</pre>}
       {run.pull_request_url ? (
-        <a href={run.pull_request_url} target="_blank" rel="noreferrer">Open the pull request →</a>
+        <a href={safeExternalHref(run.pull_request_url)} target="_blank" rel="noreferrer">Open the pull request →</a>
       ) : (
         <small>Committed locally on that branch. Review it, then push when you&rsquo;re happy.</small>
       )}
@@ -1332,7 +1333,7 @@ function AnswerBlock({
                 <li key={item.chunk_id}>
                   <small>{item.source_type.replace(/_/g, " ")}</small>
                   {item.source_url ? (
-                    <a href={item.source_url} target="_blank" rel="noreferrer">{item.source_title}</a>
+                    <a href={safeExternalHref(item.source_url)} target="_blank" rel="noreferrer">{item.source_title}</a>
                   ) : (
                     <span>{item.source_title}</span>
                   )}

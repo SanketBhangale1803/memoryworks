@@ -4,6 +4,7 @@ import { useState } from "react";
 import MarkdownAnswer from "@/components/MarkdownAnswer";
 import type { OrgAgentSession, OrgPlan } from "@/lib/orgTools";
 import type { EvidencePanelState } from "@/lib/types";
+import { safeExternalHref } from "@/lib/safeUrl";
 
 /* What Agent mode renders inside the chat: the steps the agent took, its
  * answer, the memories it cited, and — when it wants to change something —
@@ -258,7 +259,7 @@ export function EvidencePanel({ evidence, onClose }: { evidence: EvidencePanelSt
                   {(evidence.sources ?? []).map((source, index) => (
                     <li key={source.id || source.url || source.title || index}>
                       {source.url ? (
-                        <a href={source.url} target="_blank" rel="noreferrer">{source.title}</a>
+                        <a href={safeExternalHref(source.url)} target="_blank" rel="noreferrer">{source.title}</a>
                       ) : (
                         <span>{source.title}</span>
                       )}

@@ -435,6 +435,7 @@ class GitHubConnector(Connector):
         return self._api_all(f"/repos/{slug}/pulls/{number}/reviews?per_page=100")
 
     def clone(self, source: str, target: Path) -> None:
+        _check_clone_source(source)
         token = self.token()
         parsed = urlparse(source)
         # The GitHub token belongs to github.com only. A source on any other
@@ -477,9 +478,16 @@ class GitHubConnector(Connector):
                     "credential.helper=",
                     "-c",
                     "http.followRedirects=false",
+                    # Only https: no ext:: (runs commands), file:// (reads the
+                    # server's disk) or ssh/git transports.
+                    "-c",
+                    "protocol.allow=never",
+                    "-c",
+                    "protocol.https.allow=always",
                     "clone",
                     "--depth",
                     "1",
+                    "--",
                     source,
                     str(target),
                 ],
@@ -782,3 +790,22 @@ def _refresh_exchange(refresh_token: str) -> dict[str, Any]:
     )
     response.raise_for_status()
     return response.json()
+
+
+def _check_clone_source(source: str) -> None:
+    """Refuse sources that could make git run commands or reach internal hosts.
+
+    Every remote import is cloned on the server. In production only public
+    https URLs are allowed: an http/ssh URL or an address such as
+    http://arcadedb:2480 would let a user probe the server's private network.
+    """
+    from app.connectors.url_security import validate_remote_connector_url
+
+    if not source or source.lstrip().startswith("-"):
+        raise ValueError("Repository source is not a URL")
+    if settings.environment.casefold() != "production":
+        return
+    try:
+        validate_remote_connector_url(source)
+    except ValueError as exc:
+        raise ValueError(f"Only public https repository URLs can be imported: {exc}") from exc
