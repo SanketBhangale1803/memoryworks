@@ -91,6 +91,10 @@ def start(*, sanitize: bool = False) -> list[asyncio.Task]:
         # one still needs a person.
         _forever("watch", _run_watches, max(30, settings.org_watch_poll_seconds)),
     ]
+    collect_removed = getattr(graph, "collect_removed_chunks", None)
+    if collect_removed is not None:
+        # Deleted sources left search at once; this frees their chunks.
+        loops.append(_forever("removed chunks", collect_removed, 30))
     if settings.connector_sync_worker_enabled:
         loops.append(
             _forever(

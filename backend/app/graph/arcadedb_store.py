@@ -65,6 +65,42 @@ _PROJECT_EDGE_SOURCES: tuple[tuple[str, str], ...] = (("Project", "id"),) + tupl
 
 _CHUNK_ACTIVATION_ARRAYS = ("embedding", "unindexed_embedding", "activation_terms")
 _EMBEDDING_PROJECTION = "ifnull(embedding, unindexed_embedding) AS embedding"
+
+
+def _activation_on() -> bool:
+    return (settings.hcag_activation or "off").casefold() == "on"
+
+
+def _queue_chunk_delete(project_id: str, item_id: str, source_id: str, chunks: int) -> None:
+    from app.core.database import connect, utcnow
+
+    with connect() as conn:
+        conn.execute(
+            "INSERT OR IGNORE INTO graph_pending_deletes"
+            "(project_id,item_id,source_id,chunk_count,created_at) VALUES (?,?,?,?,?)",
+            (project_id, item_id, source_id, chunks, utcnow()),
+        )
+
+
+def _removed_items(project_id: str) -> set[str]:
+    """Items whose chunks still exist but whose source was deleted."""
+    from app.core.database import rows
+
+    return {
+        row["item_id"]
+        for row in rows(
+            "SELECT item_id FROM graph_pending_deletes WHERE project_id=?", (project_id,)
+        )
+    }
+
+
+def _without_removed(project_id: str, records: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    removed = _removed_items(project_id)
+    if not removed:
+        return records
+    return [record for record in records if record.get("item_id") not in removed]
+
+
 # ArcadeDB names a "BY ITEM" index without the spaces.
 ACTIVATION_LOOKUP_INDEXES = (
     "KnowledgeChunk[project_id,embedding_dimensions,embedding_has_norm]",
@@ -138,6 +174,9 @@ class ArcadeDBGraphStore(GraphStore):
     # one request stays a few megabytes even with embeddings in every chunk.
     BATCH_SIZE = 200
     ACTIVATION_BACKFILL_BATCH = 25
+    # A source with more chunks than this is deleted by the worker, not the request.
+    INLINE_DELETE_CHUNKS = 100
+    CHUNK_DELETE_BATCH = 100
     ACTIVATION_BACKFILL_PAUSE = 0.25
 
     def __init__(self, client: ArcadeClient | None = None):
@@ -429,15 +468,26 @@ class ArcadeDBGraphStore(GraphStore):
     def delete_source_knowledge(
         self, project_id: str, source_id: str, source_type: str = ""
     ) -> int:
+        """Remove a source from search now; free a large source's chunks in the background."""
         items = self.client.query(
             "SELECT id FROM KnowledgeItem WHERE project_id=:project_id AND source_id=:source_id",
             {"project_id": project_id, "source_id": source_id},
         )
         for item in items:
-            self.client.command(
-                "DELETE FROM KnowledgeChunk WHERE project_id=:project_id AND item_id=:item_id",
-                {"project_id": project_id, "item_id": item["id"]},
+            params = {"project_id": project_id, "item_id": item["id"]}
+            counted = self.client.query(
+                "SELECT count(*) AS n FROM KnowledgeChunk "
+                "WHERE project_id=:project_id AND item_id=:item_id",
+                params,
             )
+            chunks = int((counted[0] if counted else {}).get("n") or 0)
+            if chunks <= self.INLINE_DELETE_CHUNKS:
+                self.client.command(
+                    "DELETE FROM KnowledgeChunk WHERE project_id=:project_id AND item_id=:item_id",
+                    params,
+                )
+            else:
+                _queue_chunk_delete(project_id, item["id"], source_id, chunks)
         self.client.command(
             "DELETE FROM KnowledgeItem WHERE project_id=:project_id AND source_id=:source_id",
             {"project_id": project_id, "source_id": source_id},
@@ -566,7 +616,7 @@ class ArcadeDBGraphStore(GraphStore):
             )
             records.extend(page)
             if len(page) < self.CHUNK_PAGE:
-                return records
+                return _without_removed(project_id, records)
 
     def _prepared(self, project_id: str) -> PreparedChunks:
         """The project's chunks, loaded once per change and shared (app.graph.project_index)."""
@@ -581,6 +631,21 @@ class ArcadeDBGraphStore(GraphStore):
         *,
         rerank: bool = True,
     ) -> list[GraphEvidence]:
+        if _activation_on():
+            # HCAG_ACTIVATION=on: load only what the question activates, for every
+            # caller, so no path builds the whole project's index.
+            from . import activation
+
+            ranked, _ = activation.retrieve(
+                self,
+                project_id,
+                query,
+                service_name,
+                limit=limit,
+                rerank=rerank,
+                project_version=str(project_version(project_id)),
+            )
+            return ranked
         return rank_prepared(self._prepared(project_id), query, service_name, limit, rerank=rerank)
 
     def _activation_count(self, node_type: str, where: str, params: dict[str, Any]) -> int:
@@ -744,6 +809,8 @@ class ArcadeDBGraphStore(GraphStore):
         ]
 
     def chunks_for_items(self, project_id: str, item_ids: list[str]) -> list[dict[str, Any]]:
+        removed = _removed_items(project_id)
+        item_ids = [item_id for item_id in item_ids if item_id not in removed]
         if not item_ids:
             return []
         records: list[dict[str, Any]] = []
@@ -791,10 +858,13 @@ class ArcadeDBGraphStore(GraphStore):
             rows = [*rows, *({**row, "distance": 1.0} for row in zeros)]
             rows.sort(key=lambda row: row["distance"])
         return self._activation_chunks(
-            [
-                {key: value for key, value in row.items() if key != "distance"}
-                for row in rows[:limit]
-            ]
+            _without_removed(
+                project_id,
+                [
+                    {key: value for key, value in row.items() if key != "distance"}
+                    for row in rows[:limit]
+                ],
+            )
         )
 
     def term_statistics(self, project_id: str, terms: list[str]) -> tuple[int, dict[str, int]]:
@@ -814,6 +884,9 @@ class ArcadeDBGraphStore(GraphStore):
         """Prepare every project's index ahead of the first question; largest last
         so the small ones are ready soonest. Returns how many were prepared."""
         from app.core.database import rows
+
+        if _activation_on():
+            return 0  # nothing loads a whole project once activation serves answers
 
         projects = rows(
             "SELECT project_id, COUNT(*) AS n FROM knowledge_items GROUP BY project_id ORDER BY n"
@@ -896,6 +969,11 @@ class ArcadeDBGraphStore(GraphStore):
         max_hops: int = 3,
         limit: int = 12,
     ) -> list[GraphEvidence]:
+        if _activation_on():
+            # The traversal graph is built over the whole project's chunks. Until it
+            # is rebuilt over activated nodes (Phase B), this lane stays empty
+            # rather than undo activation.
+            return []
         prepared = self._prepared(project_id)
         built = False
         with prepared.graph_lock:
@@ -1217,6 +1295,43 @@ class ArcadeDBGraphStore(GraphStore):
             except ArcadeDBError:
                 logger.exception("ArcadeDB could not rebuild %s", name)
         logger.info("ArcadeDB activation indexes rebuilt")
+
+    def collect_removed_chunks(self) -> int:
+        """Free the chunks of deleted sources in small batches; returns chunks freed."""
+        from app.core.database import connect, rows
+
+        freed = 0
+        for pending in rows(
+            "SELECT project_id,item_id FROM graph_pending_deletes ORDER BY created_at"
+        ):
+            params = {"project_id": pending["project_id"], "item_id": pending["item_id"]}
+            while True:
+                activity.wait_for_answers(settings.connector_sync_yield_to_answers_seconds)
+                started = monotonic()
+                rids = [
+                    str(row["rid"])
+                    for row in self.client.query(
+                        "SELECT @rid AS rid FROM KnowledgeChunk "
+                        "WHERE project_id=:project_id AND item_id=:item_id LIMIT :limit",
+                        {**params, "limit": self.CHUNK_DELETE_BATCH},
+                    )
+                ]
+                if not rids:
+                    break
+                if not all(_RID_RE.fullmatch(rid) for rid in rids):
+                    raise ArcadeDBError("unexpected record id in chunk delete batch")
+                self.client.command(f"DELETE FROM [{','.join(rids)}]")
+                freed += len(rids)
+                logger.info(
+                    "ArcadeDB freed %d chunks of removed item %s", len(rids), pending["item_id"]
+                )
+                sleep(max(self.ACTIVATION_BACKFILL_PAUSE, monotonic() - started))
+            with connect() as conn:
+                conn.execute(
+                    "DELETE FROM graph_pending_deletes WHERE project_id=? AND item_id=?",
+                    (pending["project_id"], pending["item_id"]),
+                )
+        return freed
 
     def list_nodes(
         self,

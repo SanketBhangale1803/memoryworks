@@ -419,6 +419,16 @@ Drive before the 2026-10-06 type filter had become 47,892 of the SAP space's
 **Deletes** mark a source removed (it leaves search at once) and a background
 job frees its chunks in small batches by record id; deleting one chunk costs
 ~0.25 s in ArcadeDB, so a large source must never be deleted inside a request.
+`delete_source_knowledge` deletes the item and a source of up to 100 chunks
+inline; a larger one gets a `graph_pending_deletes` row, every chunk read skips
+its chunks, and the worker's "removed chunks" loop frees them 100 at a time.
+
+**With `HCAG_ACTIVATION=on`** no path builds a whole project's index: the store's
+`retrieve_context` itself runs activation (so direct callers are covered too),
+startup prewarm is skipped, and the 25k-chunk cap no longer applies because
+nothing counts or loads a full project. The swarm's graph-traversal lane is
+built over the full project, so it returns nothing until it is rebuilt over
+activated nodes (Phase B).
 
 ---
 

@@ -580,3 +580,80 @@ def test_activation_backfill_yields_logs_and_resumes_pending_pages(monkeypatch, 
     assert resume[1]["s0_unindexed_embedding"] == [0.0, 1.0, 0.0]
     assert index[0] == vector_index_command("KnowledgeChunk", "embedding", 2)
     assert summarize[1]["s0_thread_key"] == "p:channel:root"
+
+
+def test_large_source_leaves_search_at_once_and_the_worker_frees_its_chunks(graph, monkeypatch):
+    """Deleting one chunk costs ~0.25 s in ArcadeDB, so a request never deletes thousands."""
+    monkeypatch.setattr(arcadedb_store, "sleep", lambda seconds: None)
+
+    class DeleteClient(FakeClient):
+        remaining = [f"#1:{n}" for n in range(150)]
+
+        def query(self, command, params=None, language="sql"):
+            super().query(command, params, language)
+            if command.startswith("SELECT id FROM KnowledgeItem"):
+                return [{"id": "item_big"}]
+            if "count(*)" in command:
+                return [{"n": len(self.remaining)}]
+            if command.startswith("SELECT @rid AS rid FROM KnowledgeChunk"):
+                return [{"rid": rid} for rid in self.remaining[: params["limit"]]]
+            return []
+
+        def command(self, command, params=None, language="sql"):
+            super().command(command, params, language)
+            if command.startswith("DELETE FROM ["):
+                gone = set(command[len("DELETE FROM [") : -1].split(","))
+                self.remaining = [rid for rid in self.remaining if rid not in gone]
+            return []
+
+    client = DeleteClient()
+    store = _activation_store(client)
+    assert store.delete_source_knowledge("p", "doc:big", "doc") == 1
+
+    sent = [command for command, _, _ in client.commands]
+    assert not any(command.startswith("DELETE FROM KnowledgeChunk") for command in sent)
+    assert any(command.startswith("DELETE FROM KnowledgeItem") for command in sent)
+    chunks = [{"id": "c1", "item_id": "item_big"}, {"id": "c2", "item_id": "item_kept"}]
+    assert arcadedb_store._without_removed("p", chunks) == [chunks[1]]
+    assert store.chunks_for_items("p", ["item_big"]) == []
+
+    assert store.collect_removed_chunks() == 150
+    assert not client.remaining
+    batches = [command for command, _, _ in client.commands if command.startswith("DELETE FROM [")]
+    assert len(batches) == 2
+    assert arcadedb_store._removed_items("p") == set()
+    assert store.collect_removed_chunks() == 0
+
+
+def test_small_source_is_deleted_inline(graph):
+    client = FakeClient(
+        {"SELECT id FROM KnowledgeItem": [{"id": "item_small"}], "count(*)": [{"n": 3}]}
+    )
+    store = _activation_store(client)
+    store.delete_source_knowledge("p", "doc:small", "doc")
+
+    sent = [command for command, _, _ in client.commands]
+    assert any(command.startswith("DELETE FROM KnowledgeChunk") for command in sent)
+    assert arcadedb_store._removed_items("p") == set()
+
+
+def test_activation_on_never_builds_a_whole_project_index(monkeypatch):
+    from app.graph import activation
+
+    monkeypatch.setattr(arcadedb_store.settings, "hcag_activation", "on")
+    calls = []
+
+    def fake_retrieve(store, project_id, query, service_name=None, limit=12, **kwargs):
+        calls.append((project_id, query, limit, kwargs["rerank"]))
+        return ["activated"], None
+
+    monkeypatch.setattr(activation, "retrieve", fake_retrieve)
+    store = _activation_store(FakeClient())
+    monkeypatch.setattr(
+        store, "_prepared", lambda project_id: pytest.fail("loaded the whole project")
+    )
+
+    assert store.retrieve_context("p", "who owns billing", limit=7, rerank=False) == ["activated"]
+    assert calls == [("p", "who owns billing", 7, False)]
+    assert store.warm_indexes() == 0
+    assert store.traverse_context("p", "who owns billing") == []

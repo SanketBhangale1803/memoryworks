@@ -677,6 +677,16 @@ CREATE TABLE IF NOT EXISTS live_issues (
   updated_at TEXT NOT NULL,
   UNIQUE(workspace_id,fingerprint)
 );
+-- Large sources leave search at once and the worker frees their graph chunks
+-- in small batches (a chunk delete costs ~0.25 s in ArcadeDB).
+CREATE TABLE IF NOT EXISTS graph_pending_deletes (
+  project_id TEXT NOT NULL,
+  item_id TEXT NOT NULL,
+  source_id TEXT NOT NULL DEFAULT '',
+  chunk_count INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL,
+  PRIMARY KEY(project_id,item_id)
+);
 CREATE TABLE IF NOT EXISTS live_signals (
   id TEXT PRIMARY KEY,
   issue_id TEXT REFERENCES live_issues(id) ON DELETE CASCADE,
