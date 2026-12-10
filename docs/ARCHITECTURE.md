@@ -426,9 +426,10 @@ its chunks, and the worker's "removed chunks" loop frees them 100 at a time.
 **With `HCAG_ACTIVATION=on`** no path builds a whole project's index: the store's
 `retrieve_context` itself runs activation (so direct callers are covered too),
 startup prewarm is skipped, and the 25k-chunk cap no longer applies because
-nothing counts or loads a full project. The swarm's graph-traversal lane is
-built over the full project, so it returns nothing until it is rebuilt over
-activated nodes (Phase B).
+nothing counts or loads a full project. The swarm's graph-traversal lane starts
+from activated items and chunks, follows project-scoped edges for up to three
+hops with at most 200 frontier nodes per hop and 2,000 nodes total, and reads
+evidence chunks by ID.
 
 ---
 
