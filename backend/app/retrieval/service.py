@@ -59,6 +59,7 @@ from .reasoner import (
     validate_grounded_answer,
 )
 from .universal import universal_evidence_answer
+from .work_activity import work_activity_grounding
 
 # Below this final confidence, the diagnostic hypothesis path engages (in addition
 # to whenever the reasoner reports insufficient evidence). Prototype constant; can
@@ -252,8 +253,21 @@ class RetrievalService:
                 step,
             )
         )
+        # "What has DeepSeek been working on?" is answered from the work ledger:
+        # assigned Memory Work and the outcomes workers reported.
+        work_grounding = (
+            None
+            if status_grounding or commit_grounding
+            else work_activity_grounding(
+                query,
+                sorted({project_id, *(workspace_project_ids or [])}),
+                allowed_team_ids=allowed_team_ids,
+            )
+        )
+        if work_grounding:
+            step("Reading assigned work and reported outcomes")
         memory_grounding = None
-        if not commit_grounding and not status_grounding:
+        if not commit_grounding and not status_grounding and not work_grounding:
             step("Checking approved company memory")
             belief_grounding = (
                 None
@@ -273,6 +287,11 @@ class RetrievalService:
             grounded, evidence, searched_projects = commit_grounding
             selected_memories = []
             intent = "commit_lookup"
+        elif work_grounding:
+            grounded, evidence = work_grounding
+            searched_projects = []
+            selected_memories = []
+            intent = "work_activity"
         elif memory_grounding:
             grounded, evidence, selected_memories = memory_grounding
             project = rows("SELECT id,name,repository FROM projects WHERE id=?", (project_id,))

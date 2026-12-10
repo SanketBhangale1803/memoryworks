@@ -2017,7 +2017,7 @@ def validate_grounded_answer(
 
     if not grounded.get("sufficient"):
         return grounded
-    if grounded.get("answer_kind") == "semantic_change":
+    if grounded.get("answer_kind") in {"semantic_change", "work_activity"}:
         # The belief ledger has its own source-backed old→new contract. Do not
         # downgrade it merely because the natural-language question also says
         # "latest commit."
