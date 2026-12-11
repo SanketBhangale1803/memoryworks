@@ -61,7 +61,7 @@ class CompanyMemoryService:
         historical: bool = False,
     ) -> list[dict[str, Any]]:
         candidates = self._candidates(title, content, source_type, metadata)
-        return [
+        units = [
             self.create(
                 project_id,
                 kind,
@@ -76,6 +76,11 @@ class CompanyMemoryService:
             )
             for kind, subject, statement, confidence in candidates[:40]
         ]
+        # Re-ingesting the same bytes after an extraction fix must retire what
+        # the new rules no longer produce. The change-set path does this when a
+        # revision is created; this covers unchanged sources too.
+        self._retire_unproduced_source_memories(project_id, source_id, candidates)
+        return units
 
     def create(
         self,
@@ -214,11 +219,47 @@ class CompanyMemoryService:
         return decode(item) if item else None
 
     def retire_source_memories(self, project_id: str, source_id: str) -> list[str]:
+        return self._retire_source_memories(project_id, source_id)
+
+    def _retire_unproduced_source_memories(
+        self,
+        project_id: str,
+        source_id: str,
+        candidates: list[tuple[str, str, str, float]],
+    ) -> list[str]:
+        produced = {
+            (kind, _memory_key(subject), _memory_key(content))
+            for kind, subject, content, _ in candidates[:40]
+        }
+        return self._retire_source_memories(project_id, source_id, keep=produced)
+
+    def _retire_source_memories(
+        self,
+        project_id: str,
+        source_id: str,
+        *,
+        keep: set[tuple[str, str, str]] | None = None,
+    ) -> list[str]:
         current = [
-            item
-            for item in self.list(project_id, latest=True, limit=10_000)
-            if source_id in item.get("source_ids", [])
+            decode(item)
+            for item in rows(
+                """SELECT * FROM memory_units WHERE project_id=? AND is_latest=1
+                AND EXISTS (SELECT 1 FROM json_each(source_ids_json) WHERE value=?)
+                ORDER BY updated_at DESC""",
+                (project_id, source_id),
+            )
         ]
+        if keep is not None:
+            current = [
+                item
+                for item in current
+                if (
+                    item.get("type"),
+                    _memory_key(item.get("subject", "")),
+                    _memory_key(item.get("content", "")),
+                )
+                not in keep
+            ]
         if not current:
             return []
         now = utcnow()
@@ -437,6 +478,10 @@ class CompanyMemoryService:
 def _first_lasting(units: list[dict[str, Any]]) -> str:
     """The first memory that can stand as a successor; events cannot."""
     return next((unit["id"] for unit in units if unit.get("type") not in EVENT_KINDS), "")
+
+
+def _memory_key(value: Any) -> str:
+    return str(value or "").casefold()
 
 
 def _record_key(prefix: str, number: str) -> str:

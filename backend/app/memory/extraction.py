@@ -134,6 +134,80 @@ POLICY_NARRATION_RE = re.compile(
     re.I,
 )
 
+# Personal documents describe one person, not company policy. A résumé or
+# cover letter can mention a named project as a neutral fact; it cannot set a
+# rule the company must follow or report an incident the company had. A chat
+# export or incident thread can be first-person without being a personal
+# document, so the weak body signals only apply to document-like sources.
+PERSONAL_SOURCE_TYPES = {
+    "doc",
+    "document",
+    "email",
+    "email_export",
+    "pdf",
+    "repo_file",
+    "text",
+    "upload",
+    "web_page",
+}
+PERSONAL_TITLE_RE = re.compile(
+    r"\b(?:resume|résumé|curriculum\s+vitae|cv|cover[ _-]?letter|"
+    r"personal\s+(?:statement|letter|history))\b",
+    re.I,
+)
+PERSONAL_SALUTATION_RE = re.compile(r"^\s*(?:dear\b|to\s+whom\s+it\s+may\s+concern\b)", re.I | re.M)
+PERSONAL_SIGN_OFF_RE = re.compile(
+    r"^\s*(?:sincerely|best\s+regards|kind\s+regards|regards|respectfully|"
+    r"yours\s+(?:sincerely|faithfully|truly)|thank\s+you\s+for\s+your\s+"
+    r"(?:time|consideration))\b",
+    re.I | re.M,
+)
+JOB_APPLICATION_RE = re.compile(
+    r"\b(?:i(?:'m| am)\s+writing\s+to\s+apply|apply(?:ing)?\s+for\s+(?:the|a|an)?\s*"
+    r"[a-z][\w -]{0,40}?\s+(?:role|position|job)|job\s+application|cover\s+letter|"
+    r"hiring\s+(?:team|manager)|recruit(?:er|ment)|(?:work|professional)\s+experience|"
+    r"curriculum\s+vitae|references\s+available)\b",
+    re.I,
+)
+FIRST_PERSON_RE = re.compile(r"\b(?:i|me|my|mine|myself)\b", re.I)
+FIRST_PERSON_NARRATION_RE = re.compile(
+    r"(?:^|[.!?]\s+)(?:i|i['’](?:m|ve|d|ll)|my|me)\b"
+    r"|\bi\s+(?:designed|built|led|created|wrote|developed|architected|launched|shipped|"
+    r"migrated|implemented|introduced|added|fixed|reduced|improved|managed|owned|ran|"
+    r"caused|made|saw|noticed|discovered|found|helped|tested|deployed|investigated|"
+    r"resolved|handled|chose|picked|prefer|recommend|suggest|"
+    r"am|was|have|had|understand|think|believe|feel|know|learned|worked|currently|also|"
+    r"most)\b",
+    re.I,
+)
+EVALUATIVE_FIRST_PERSON_RE = re.compile(
+    r"\b(?:i\s+(?:am|feel|believe|think|understand|hope|love|enjoy|prefer|want|aspire)|"
+    r"my\s+(?:passion|goal|dream|objective|experience|background)|most\s+proud|"
+    r"passionate|excited)\b",
+    re.I,
+)
+# A title-cased product ("AgentGate"), an acronym ("SAP"), or a named service
+# ("checkout-api") is concrete enough to keep as a neutral personal fact.
+PROJECT_NAME_RE = re.compile(
+    r"\b(?:[A-Z][a-z0-9]*(?:[A-Z][a-z0-9]*)+|[A-Z]{2,}"
+    r"|[a-z][a-z0-9]*(?:[-_][a-z0-9]+)*"
+    r"[-_](?:service|api|app|platform|engine|gateway|system|tool))\b"
+)
+# An incident is an event, not a sentence that happens to contain "policy" or
+# "layer". A bare "error handling" is a topic; "an error occurred" is an event.
+INCIDENT_EVENT_RE = re.compile(
+    r"\b(?:fail(?:ed|s|ure|ures)?|outages?|"
+    r"incidents?\b(?!\s+(?:response|process|policy|plan|management|commander|report|"
+    r"review|postmortem|playbook|runbook|handling|preparedness|readiness))|"
+    r"time(?:d?\s*out|outs?)|crash(?:ed|es)?|rolled?\s+back|rollbacks?|regressed|"
+    r"regressions?|downtime|broke|broken|errored|took\s+down|brought\s+down)\b"
+    r"|\b(?:returned|threw|emitted|logged|raised|produced|experienced|saw|had)\s+"
+    r"(?:\w+\s+){0,2}errors?\b"
+    r"|\berrors?\b(?=\s+(?:occurred|happened|spiked|surged|caused|took|forced|"
+    r"broke|appeared|rose|increased|during|after|in\s+the))\b",
+    re.I,
+)
+
 
 def extract_atomic_memories(
     title: str,
@@ -159,14 +233,24 @@ def extract_atomic_memories(
     elif source_type == "repo_file":
         if suffix in DOC_SUFFIXES:
             candidates.extend(_markdown_structure(content))
-            candidates.extend(_prose_candidates(content))
+            candidates.extend(
+                _prose_candidates(
+                    content,
+                    personal=_is_personal_document(title, content, source_type),
+                )
+            )
         elif name in CONFIG_NAMES or suffix in {".json", ".toml", ".yaml", ".yml"}:
             candidates.extend(_configuration_candidates(name, content))
         elif suffix in CODE_SUFFIXES:
             candidates.extend(_code_candidates(path, content))
     elif source_type in PROSE_SOURCE_TYPES:
         candidates.extend(_markdown_structure(content))
-        candidates.extend(_prose_candidates(content))
+        candidates.extend(
+            _prose_candidates(
+                content,
+                personal=_is_personal_document(title, content, source_type),
+            )
+        )
 
     return _deduplicate(candidates)[:40]
 
@@ -468,13 +552,14 @@ def _unwrap(content: str) -> str:
     return "\n".join(lines)
 
 
-def _prose_candidates(content: str) -> list[MemoryCandidate]:
+def _prose_candidates(content: str, *, personal: bool = False) -> list[MemoryCandidate]:
     output: list[MemoryCandidate] = []
     for raw in re.split(r"(?<=[.!?])\s+|\n+", _unwrap(content)):
         text = re.sub(r"^[-*#>\s]+", "", raw).strip().strip("`")
         label = PROSE_LABEL_RE.match(text)
         statement = text[label.end() :] if label else text
         imperative_policy = IMPERATIVE_POLICY_RE.match(statement)
+        first_person = _is_first_person_narration(statement)
         lower = statement.casefold()
         if (
             (len(text) < 18 and not imperative_policy)
@@ -490,25 +575,31 @@ def _prose_candidates(content: str) -> list[MemoryCandidate]:
             continue
         kind, confidence = "", 0.0
         if label:
-            kind, confidence = (
-                ("decision", 0.92) if label[1].casefold() == "decision" else ("policy", 0.9)
-            )
-        elif imperative_policy:
+            if label[1].casefold() == "decision":
+                kind, confidence = "decision", 0.92
+            elif not first_person:
+                kind, confidence = "policy", 0.9
+        elif imperative_policy and not first_person:
             kind, confidence = "policy", 0.9
         elif re.search(r"\b(decided|decision|we will|should|must use|use .+ instead)\b", lower):
             kind, confidence = "decision", 0.92
-        elif _is_normative_policy(statement):
+        elif _is_normative_policy(statement) and not first_person:
             kind, confidence = "policy", 0.9
-        elif re.search(r"\b(owner|owns|owned by|maintained by|responsible for)\b", lower):
-            kind, confidence = "ownership", 0.9
-        elif re.search(r"\b(depends on|connects to|uses kafka|uses redis)\b", lower):
-            kind, confidence = "dependency", 0.88
-        elif re.search(r"\b(run|install|deploy|start|configure)\b", lower) and "`" in raw:
-            kind, confidence = "procedure", 0.84
-        elif re.search(
-            r"\b(fail(?:ed|s|ures?)?|outages?|incidents?|time(?:outs?|d out)|crash(?:ed|es)?)\b",
-            lower,
+        elif not first_person and re.search(
+            r"\b(owner|owns|owned by|maintained by|responsible for)\b", lower
         ):
+            kind, confidence = "ownership", 0.9
+        elif not first_person and re.search(
+            r"\b(depends on|connects to|uses kafka|uses redis)\b", lower
+        ):
+            kind, confidence = "dependency", 0.88
+        elif (
+            not first_person
+            and re.search(r"\b(run|install|deploy|start|configure)\b", lower)
+            and "`" in raw
+        ):
+            kind, confidence = "procedure", 0.84
+        elif _is_incident_event(statement) and not first_person:
             kind, confidence = "incident", 0.86
         elif re.search(
             r"\b(prototype|application|app|service|tool)\b.{0,100}"
@@ -520,9 +611,56 @@ def _prose_candidates(content: str) -> list[MemoryCandidate]:
             r"\b(is|are|uses|built with|powered by|defaults to|listens on)\b", lower
         ):
             kind, confidence = "fact", 0.82
-        if kind:
+        if kind and (not personal or _keep_personal_candidate(kind, statement)):
             output.append((kind, _subject(text), text, confidence))
     return output
+
+
+def _is_personal_document(title: str, content: str, source_type: str = "") -> bool:
+    """True when a prose source is one person's résumé, letter, or narration.
+
+    Cheap signals only: the title, a salutation or sign-off, job-application
+    phrases, and first-person density. A postmortem that happens to say "I"
+    is still an engineering record because it names an event.
+    """
+    heading = title or ""
+    body = content or ""
+    if PERSONAL_TITLE_RE.search(heading):
+        return True
+    # A chat thread or issue can be first-person without being someone's
+    # résumé; only document-like sources get the weaker body signals.
+    if source_type and source_type.casefold() not in PERSONAL_SOURCE_TYPES:
+        return False
+    salutation = bool(PERSONAL_SALUTATION_RE.search(body))
+    sign_off = bool(PERSONAL_SIGN_OFF_RE.search(body))
+    applications = len(JOB_APPLICATION_RE.findall(body))
+    first_person = len(FIRST_PERSON_RE.findall(body))
+    words = len(re.findall(r"[A-Za-z][A-Za-z'’\-]*", body))
+    density = first_person / words if words else 0.0
+    if (salutation or sign_off) and (applications or first_person >= 2):
+        return True
+    if applications >= 2 and first_person >= 2:
+        return True
+    return first_person >= 4 and density >= 0.05 and not INCIDENT_EVENT_RE.search(body)
+
+
+def _is_first_person_narration(text: str) -> bool:
+    """True for "I designed", "I am most proud", "I understand" narration."""
+    return bool(FIRST_PERSON_NARRATION_RE.search(text))
+
+
+def _is_incident_event(text: str) -> bool:
+    """An incident needs an event word, not just "policy" or "layer" prose."""
+    return bool(INCIDENT_EVENT_RE.search(text))
+
+
+def _keep_personal_candidate(kind: str, statement: str) -> bool:
+    """Personal documents contribute at most neutral facts about named projects."""
+    if kind != "fact" or not PROJECT_NAME_RE.search(statement):
+        return False
+    return not (
+        _is_first_person_narration(statement) and EVALUATIVE_FIRST_PERSON_RE.search(statement)
+    )
 
 
 def _is_normative_policy(text: str) -> bool:

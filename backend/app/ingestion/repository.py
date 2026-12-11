@@ -94,7 +94,7 @@ EXCLUDED_PATHS = {
 SENSITIVE_SUFFIXES = {".key", ".pem", ".p12", ".pfx"}
 MAX_FILE_BYTES = 1_500_000
 MAX_FILES = 5000
-INDEX_SCHEMA_VERSION = 4
+INDEX_SCHEMA_VERSION = 5
 
 
 class RepositoryIngestor:
