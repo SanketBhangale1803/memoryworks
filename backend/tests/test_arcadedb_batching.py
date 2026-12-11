@@ -582,6 +582,10 @@ def test_activation_backfill_yields_logs_and_resumes_pending_pages(monkeypatch, 
     assert summarize[1]["s0_thread_key"] == "p:channel:root"
 
 
+ITEM_LOOKUP = "SELECT @rid AS rid, id, project_id, source_id, source_type FROM KnowledgeItem"
+SMALL_ITEM = {"rid": "#2:1", "id": "item_small", "project_id": "p", "source_id": "doc:small"}
+
+
 def test_large_source_leaves_search_at_once_and_the_worker_frees_its_chunks(graph, monkeypatch):
     """Deleting one chunk costs ~0.25 s in ArcadeDB, so a request never deletes thousands."""
     monkeypatch.setattr(arcadedb_store, "sleep", lambda seconds: None)
@@ -591,8 +595,10 @@ def test_large_source_leaves_search_at_once_and_the_worker_frees_its_chunks(grap
 
         def query(self, command, params=None, language="sql"):
             super().query(command, params, language)
-            if command.startswith("SELECT id FROM KnowledgeItem"):
-                return [{"id": "item_big"}]
+            if command.startswith(ITEM_LOOKUP):
+                return [
+                    {"rid": "#2:1", "id": "item_big", "project_id": "p", "source_id": "doc:big"}
+                ]
             if "count(*)" in command:
                 return [{"n": len(self.remaining)}]
             if command.startswith("SELECT @rid AS rid, project_id, item_id FROM KnowledgeChunk"):
@@ -615,14 +621,17 @@ def test_large_source_leaves_search_at_once_and_the_worker_frees_its_chunks(grap
 
     sent = [command for command, _, _ in client.commands]
     assert not any(command.startswith("DELETE FROM KnowledgeChunk") for command in sent)
-    assert any(command.startswith("DELETE FROM KnowledgeItem") for command in sent)
+    assert "DELETE FROM [#2:1]" in sent
+    assert not any(command.startswith("DELETE FROM KnowledgeItem") for command in sent)
     chunks = [{"id": "c1", "item_id": "item_big"}, {"id": "c2", "item_id": "item_kept"}]
     assert arcadedb_store._without_removed("p", chunks) == [chunks[1]]
     assert store.chunks_for_items("p", ["item_big"]) == []
 
     assert store.collect_removed_chunks() == 150
     assert not client.remaining
-    batches = [command for command, _, _ in client.commands if command.startswith("DELETE FROM [")]
+    batches = [
+        command for command, _, _ in client.commands if command.startswith("DELETE FROM [#1:")
+    ]
     assert len(batches) == 2
     assert arcadedb_store._removed_items("p") == set()
     assert store.collect_removed_chunks() == 0
@@ -631,7 +640,7 @@ def test_large_source_leaves_search_at_once_and_the_worker_frees_its_chunks(grap
 def test_small_source_is_deleted_inline(graph):
     client = FakeClient(
         {
-            "SELECT id FROM KnowledgeItem": [{"id": "item_small"}],
+            ITEM_LOOKUP: [SMALL_ITEM],
             "count(*)": [{"n": 3}],
             "SELECT @rid AS rid, project_id, item_id": [
                 {"rid": f"#1:{n}", "project_id": "p", "item_id": "item_small"} for n in range(3)
@@ -662,7 +671,7 @@ def test_chunk_delete_rebuilds_stale_indexes_and_retries(graph):
 
     client = StaleIndexClient(
         {
-            "SELECT id FROM KnowledgeItem": [{"id": "item_small"}],
+            ITEM_LOOKUP: [SMALL_ITEM],
             "count(*)": [{"n": 3}],
             "SELECT @rid AS rid, project_id, item_id": [
                 {"rid": f"#1:{n}", "project_id": "p", "item_id": "item_small"} for n in range(3)
@@ -689,7 +698,7 @@ def test_unrelated_delete_errors_are_not_retried(graph):
 
     client = BrokenClient(
         {
-            "SELECT id FROM KnowledgeItem": [{"id": "item_small"}],
+            ITEM_LOOKUP: [SMALL_ITEM],
             "count(*)": [{"n": 3}],
             "SELECT @rid AS rid, project_id, item_id": [
                 {"rid": f"#1:{n}", "project_id": "p", "item_id": "item_small"} for n in range(3)
@@ -707,7 +716,7 @@ def test_stale_index_never_leaks_or_deletes_another_projects_chunks(graph):
     own = {"rid": "#1:1", "project_id": "p", "item_id": "item_small"}
     client = FakeClient(
         {
-            "SELECT id FROM KnowledgeItem": [{"id": "item_small"}],
+            ITEM_LOOKUP: [SMALL_ITEM],
             "count(*)": [{"n": 2}],
             "SELECT @rid AS rid, project_id, item_id": [own, foreign],
             "SELECT project_id FROM KnowledgeChunk": [{"project_id": "p"}, {"project_id": "other"}],
@@ -729,6 +738,64 @@ def test_stale_index_never_leaks_or_deletes_another_projects_chunks(graph):
     store.collect_removed_chunks()
     assert "REBUILD INDEX `KnowledgeChunk[project_id]`" in [c for c, _, _ in client.commands]
     assert not any("KnowledgeChunk_0_123" in c for c, _, _ in client.commands)
+
+
+def test_item_delete_checks_project_and_source_before_touching_chunks(graph):
+    client = FakeClient(
+        {
+            ITEM_LOOKUP: [
+                SMALL_ITEM,
+                {**SMALL_ITEM, "rid": "#2:2", "id": "foreign", "project_id": "other"},
+                {**SMALL_ITEM, "rid": "#2:3", "id": "unrelated", "source_id": "doc:other"},
+                {"rid": "#2:4", "id": "missing", "source_id": "doc:small"},
+            ],
+            "count(*)": [{"n": 150}],
+        }
+    )
+    store = _activation_store(client)
+    assert store.delete_source_knowledge("p", "doc:small") == 1
+    assert arcadedb_store._removed_items("p") == {"item_small"}
+    assert [p["item_id"] for sql, p, _ in client.queries if "KnowledgeChunk" in sql] == [
+        "item_small"
+    ]
+    sent = [sql for sql, _, _ in client.commands]
+    assert sent == [
+        "DELETE FROM [#2:1]",
+        "DELETE FROM EvidenceSource WHERE project_id=:project_id AND id=:source_id",
+    ]
+    assert "p" in arcadedb_store._DRIFT_SUSPECTS
+
+
+def test_item_delete_rejects_invalid_rid_before_writes():
+    client = FakeClient({ITEM_LOOKUP: [SMALL_ITEM, {**SMALL_ITEM, "rid": "#2:3]"}]})
+    with pytest.raises(ArcadeDBError, match="record id"):
+        _activation_store(client).delete_source_knowledge("p", "doc:small")
+    assert not client.commands
+    assert len(client.queries) == 1
+
+
+def test_bulk_item_delete_checks_each_page_and_repository_type():
+    class PagedClient(FakeClient):
+        def query(self, command, params=None, language="sql"):
+            assert command.startswith(ITEM_LOOKUP)
+            if "@rid>#2:2" in command:
+                return [{**SMALL_ITEM, "rid": "#2:3", "source_type": "doc"}]
+            return [
+                {**SMALL_ITEM, "source_type": "repo_file"},
+                {**SMALL_ITEM, "rid": "#2:2", "source_type": "repo_file", "project_id": "other"},
+            ]
+
+    client = PagedClient()
+    store = _activation_store(client)
+    store.BATCH_SIZE = 2
+    store.clear_repository_knowledge("p")
+    assert [sql for sql, _, _ in client.commands if sql.startswith("DELETE FROM [")] == [
+        "DELETE FROM [#2:1]"
+    ]
+    assert not any("DELETE FROM KnowledgeItem" in sql for sql, _, _ in client.commands)
+    client.commands.clear()
+    assert store.delete_project_nodes("p", ["KnowledgeItem"]) == 2
+    assert [sql for sql, _, _ in client.commands] == ["DELETE FROM [#2:1]", "DELETE FROM [#2:3]"]
 
 
 def test_activation_on_never_builds_a_whole_project_index(monkeypatch):

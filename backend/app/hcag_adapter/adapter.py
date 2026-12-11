@@ -10,6 +10,7 @@ from hashlib import sha256
 from typing import Any
 
 from app.core.config import settings
+from app.graph.activation import bounded_query
 from app.graph.base import GraphEvidence, GraphStore
 from app.retrieval.semantic import get_semantic_provider
 from app.retrieval.universal import plan_query
@@ -350,7 +351,14 @@ class HCAGAdapter:
         route: RouteResult | None = None,
     ) -> list[GraphEvidence]:
         route = route or self.route_query(project_id, query)
-        plan = plan_query(route.resolved_query or query)
+        resolved = route.resolved_query or query
+        focused = bounded_query(resolved)
+        long_objective = focused != resolved
+        plan = plan_query(focused)
+        if long_objective:
+            # Each rewrite repeats chunk IDF lookups. The cross-encoder alone
+            # can take 7s, so use one hybrid pass for a condensed objective.
+            plan = replace(plan, retrieval_queries=plan.retrieval_queries[:1])
         merged: dict[str, GraphEvidence] = {}
         matches: dict[str, list[str]] = {}
         mode = (settings.hcag_activation or "off").casefold()
@@ -364,7 +372,7 @@ class HCAGAdapter:
             activated = activation.activate(
                 self.graph,
                 project_id,
-                route.resolved_query or query,
+                focused,
                 route_window=route.context_window,
                 project_version=str(project_version(project_id)),
             )
@@ -378,7 +386,7 @@ class HCAGAdapter:
                 route.context_window,
                 # The cross-encoder judges the question as asked; reranking each
                 # rewrite too cost ~7s apiece and timed out workspace answers.
-                rerank=query_index == 0,
+                rerank=query_index == 0 and not long_objective,
                 shadow=query_index == 0,
                 activated=activated,
             )

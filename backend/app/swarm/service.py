@@ -22,6 +22,7 @@ from typing import Any
 from app.core.config import settings
 from app.core.database import connect, new_id, rows, utcnow
 from app.governance import ScopeService
+from app.graph.activation import bounded_query
 from app.graph.base import GraphEvidence
 from app.graph.project_index import ProjectTooLargeToIndex
 from app.hcag_adapter import HCAGAdapter
@@ -97,7 +98,7 @@ class ContextActivationSwarm:
                 "bounded query-seeded relationship traversal",
                 lambda: self.graph.traverse_context(
                     project_id,
-                    route.resolved_query or query,
+                    bounded_query(route.resolved_query or query),
                     max_hops=self._required_hops(route),
                     limit=18,
                 ),
@@ -380,6 +381,7 @@ class ContextActivationSwarm:
             limit=500,
             allowed_team_ids=allowed_team_ids,
         )
+        query = bounded_query(query)
         terms = self._terms(query)
         ranked: list[tuple[float, dict[str, Any]]] = []
         for memory in memories:
