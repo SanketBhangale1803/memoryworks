@@ -5,7 +5,7 @@ The walk is described in docs/ARCHITECTURE.md ("HCAG activation"):
 1. windows: the routed window, when routing picked a specific one (a boost, never a filter)
 2. activate_sources: the top sources in those windows (centroid + term overlap)
 3. neighbour_items: one graph hop from those sources
-4. chunks_for_items: the chunks of the activated sources only
+4. activation_chunks_for_items: a bounded sample of each activated source's chunks
 5. nearest_chunks: a project-wide vector lane, so a detail buried in a source
    whose centroid did not match is still a candidate
 6. rank_records over the few hundred candidates
@@ -177,7 +177,7 @@ def activate(
         project_id,
         project_version,
         source_ids + neighbours,
-        lambda ids: store.chunks_for_items(project_id, ids),
+        lambda ids: store.activation_chunks_for_items(project_id, ids),
     )
     recall = store.nearest_chunks(project_id, vector, limit=RECALL_LIMIT)
     candidates: dict[str, dict[str, Any]] = {}

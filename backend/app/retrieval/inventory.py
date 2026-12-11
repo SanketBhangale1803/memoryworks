@@ -54,12 +54,13 @@ def inventory_reply(query: str, project_ids: list[str], workspace_id: str) -> di
         f"""SELECT p.id, p.name, p.repository,
                    (SELECT COUNT(*) FROM knowledge_items k WHERE k.project_id = p.id) AS sources,
                    (SELECT MAX(created_at) FROM knowledge_items k WHERE k.project_id = p.id) AS newest
-            FROM projects p WHERE p.id IN ({placeholders}) ORDER BY p.name""",
-        tuple(project_ids),
+            FROM projects p WHERE p.id IN ({placeholders}) ORDER BY p.name LIMIT ?""",
+        (*project_ids, len(project_ids)),
     )
     connections = rows(
-        """SELECT provider, display_name, status, revoked_at FROM oauth_token_grants
-           WHERE workspace_id=? ORDER BY provider""",
+        """SELECT provider, MIN(display_name) AS display_name FROM oauth_token_grants
+           WHERE workspace_id=? AND COALESCE(revoked_at,'')='' AND status IN ('','active','connected')
+           GROUP BY provider ORDER BY provider LIMIT 200""",
         (workspace_id,),
     )
     repositories = [space for space in spaces if space.get("repository")]
@@ -84,20 +85,13 @@ def inventory_reply(query: str, project_ids: list[str], workspace_id: str) -> di
     if others:
         parts.append("\n**Other memory spaces**")
         parts.extend(line(space) for space in others)
-    live = {}
-    for grant in connections:
-        if grant.get("revoked_at") or str(grant.get("status") or "") not in {
-            "",
-            "active",
-            "connected",
-        }:
-            continue
-        live.setdefault(grant["provider"], grant.get("display_name") or "")
-    if live:
+    if connections:
         parts.append("\n**Connected sources**")
         parts.extend(
             f"- {PROVIDER_NAMES.get(provider, provider)}" + (f" ({account})" if account else "")
-            for provider, account in live.items()
+            for provider, account in (
+                (grant["provider"], grant["display_name"]) for grant in connections
+            )
         )
     parts.append("\nManage them on **Sources**; add more on **Add knowledge**.")
     return _reply("\n".join(parts))

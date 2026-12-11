@@ -6,6 +6,7 @@ import re
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+from app.core.config import settings
 from app.core.database import connect, decode, new_id, row, rows, utcnow
 from app.governance.scopes import ScopeService
 from app.graph.base import GraphStore
@@ -122,10 +123,11 @@ class CompanyBrainService:
         return [
             decode(item)
             for item in rows(
-                "SELECT * FROM memory_units WHERE project_id=? AND is_latest=1 ORDER BY updated_at DESC",
-                (project_id,),
+                """SELECT * FROM memory_units WHERE project_id=? AND is_latest=1
+                AND EXISTS (SELECT 1 FROM json_each(source_ids_json) WHERE value=?)
+                ORDER BY updated_at DESC""",
+                (project_id, source_id),
             )
-            if source_id in json.loads(item.get("source_ids_json") or "[]")
         ]
 
     def finalize_change_set(
@@ -277,17 +279,18 @@ class CompanyBrainService:
     def version_vector(
         self, project_id: str, source_ids: list[str] | None = None
     ) -> dict[str, int]:
-        records = rows(
-            """SELECT source_id,max(version) version FROM source_revisions
-            WHERE project_id=? GROUP BY source_id""",
-            (project_id,),
-        )
-        wanted = set(source_ids or [])
-        return {
-            item["source_id"]: int(item["version"])
-            for item in records
-            if not wanted or item["source_id"] in wanted
-        }
+        select = "SELECT source_id,max(version) version FROM source_revisions WHERE project_id=?"
+        if source_ids:
+            records = rows(
+                select
+                + " AND source_id IN (SELECT value FROM json_each(?)) GROUP BY source_id LIMIT ?",
+                (project_id, json.dumps(source_ids), len(source_ids)),
+            )
+        elif (settings.hcag_activation or "off").casefold() == "on" and source_ids is not None:
+            return {}
+        else:
+            records = rows(select + " GROUP BY source_id", (project_id,))
+        return {item["source_id"]: int(item["version"]) for item in records}
 
     def create_context_envelope(
         self,
@@ -320,13 +323,10 @@ class CompanyBrainService:
             )
         )
         vector = self.version_vector(project_id, source_ids)
-        skill_ids = [
-            item["id"]
-            for item in rows(
-                "SELECT id FROM skill_specs WHERE project_id=? AND status='current' ORDER BY version DESC",
-                (project_id,),
-            )
-        ]
+        skill_query = "SELECT id FROM skill_specs WHERE project_id=? AND status='current' ORDER BY version DESC"
+        if (settings.hcag_activation or "off").casefold() == "on":
+            skill_query += " LIMIT 100"
+        skill_ids = [item["id"] for item in rows(skill_query, (project_id,))]
         now = utcnow()
         expires = (datetime.now(UTC) + timedelta(minutes=30)).isoformat()
         with connect() as conn:
@@ -581,14 +581,13 @@ class CompanyBrainService:
     ) -> list[str]:
         affected: list[str] = []
         for revision in rows(
-            """SELECT ar.* FROM artifact_revisions ar JOIN artifacts a ON a.current_revision_id=ar.id
-            WHERE ar.project_id=?""",
-            (project_id,),
+            """SELECT ar.id,ar.artifact_id FROM artifact_revisions ar
+            JOIN artifacts a ON a.current_revision_id=ar.id WHERE ar.project_id=?
+            AND (EXISTS (SELECT 1 FROM json_each(ar.source_ids_json) WHERE value=?)
+                 OR EXISTS (SELECT 1 FROM json_each(ar.memory_ids_json)
+                            WHERE value IN (SELECT value FROM json_each(?))))""",
+            (project_id, source_id, json.dumps(sorted(memory_ids))),
         ):
-            sources = set(json.loads(revision.get("source_ids_json") or "[]"))
-            memories = set(json.loads(revision.get("memory_ids_json") or "[]"))
-            if source_id not in sources and not memory_ids.intersection(memories):
-                continue
             affected.append(revision["artifact_id"])
             with connect() as conn:
                 conn.execute(
@@ -610,12 +609,15 @@ class CompanyBrainService:
         return affected
 
     def _invalidate_skills(self, project_id: str, memory_ids: set[str]) -> list[str]:
+        if not memory_ids:
+            return []
         affected: list[str] = []
         for skill in rows(
-            "SELECT * FROM skill_specs WHERE project_id=? AND status='current'", (project_id,)
+            """SELECT id FROM skill_specs WHERE project_id=? AND status='current'
+            AND EXISTS (SELECT 1 FROM json_each(memory_ids_json)
+                        WHERE value IN (SELECT value FROM json_each(?)))""",
+            (project_id, json.dumps(sorted(memory_ids))),
         ):
-            if not memory_ids.intersection(json.loads(skill.get("memory_ids_json") or "[]")):
-                continue
             affected.append(skill["id"])
             with connect() as conn:
                 conn.execute("UPDATE skill_specs SET status='stale' WHERE id=?", (skill["id"],))

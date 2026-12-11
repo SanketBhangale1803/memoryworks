@@ -224,6 +224,12 @@ class GraphStore(ABC):
             if chunk.get("item_id") in wanted
         ]
 
+    def activation_chunks_for_items(
+        self, project_id: str, item_ids: list[str]
+    ) -> list[dict[str, Any]]:
+        """Load the cacheable leaves of activated items. Stores may bound each item."""
+        return self.chunks_for_items(project_id, item_ids)
+
     def nearest_chunks(
         self, project_id: str, query_embedding: list[float], *, limit: int = 50
     ) -> list[dict[str, Any]]:

@@ -19,6 +19,7 @@ from dataclasses import replace
 from time import monotonic
 from typing import Any
 
+from app.core.config import settings
 from app.core.database import connect, new_id, rows, utcnow
 from app.governance import ScopeService
 from app.graph.base import GraphEvidence
@@ -307,6 +308,16 @@ class ContextActivationSwarm:
                 },
             )
         except ProjectTooLargeToIndex as exc:
+            if (settings.hcag_activation or "off").casefold() == "on":
+                logger.error("Legacy project index requested by %s for %s", agent, project_id)
+                return AgentReport(
+                    agent=agent,
+                    role=role,
+                    project_id=project_id,
+                    status="failed",
+                    latency_ms=round((monotonic() - started) * 1000),
+                    error="Activated retrieval unavailable",
+                )
             return AgentReport(
                 agent=agent,
                 role=role,
