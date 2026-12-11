@@ -6,11 +6,14 @@ services:
     restart: unless-stopped
     # Memory caps keep one runaway process inside its own container: the kernel
     # stops it there instead of the whole server running out (2026-10-06).
-    # Heap is 2 GB (JAVA_OPTS); the rest is JVM overhead and page cache.
-    mem_limit: 2800m
+    # Heap is 2.9 GB (JAVA_OPTS); the rest is JVM overhead and page cache.
+    # Raised from 2 GB on 2026-12-11: the heap sat at 2.4-2.7 GB of 2.73 and
+    # HCAG activation moved search work from the backend into ArcadeDB. All
+    # caps together stay under the server's 7.75 GB.
+    mem_limit: 3700m
     environment:
       JAVA_OPTS: >-
-        -Xms512m -Xmx2g
+        -Xms512m -Xmx2900m
         -Darcadedb.server.rootPassword=${ARCADEDB_PASSWORD:?set ARCADEDB_PASSWORD}
     volumes:
       - arcadedb_data:/home/arcadedb/databases
@@ -25,8 +28,9 @@ services:
     build:
       context: backend
     restart: unless-stopped
-    # Holds the per-project ranking indexes (~30 KB a chunk, capped by GRAPH_INDEX_MAX_CHUNKS).
-    mem_limit: 2300m
+    # With HCAG_ACTIVATION=on no per-project ranking index is held here (the
+    # legacy path cached ~30 KB a chunk); ~1.2 GB in use on 2026-12-11.
+    mem_limit: 1800m
     env_file: ${ORGMEMORY_ENV_FILE:-.env.production}
     environment: &backend-env
       ENVIRONMENT: production
