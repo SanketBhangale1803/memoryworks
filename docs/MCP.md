@@ -36,7 +36,7 @@ Then run `/mcp` in Claude Code and choose **Authenticate**; a browser window ope
 | `orgmemory_list_memory_conflicts` / `orgmemory_list_memory_updates` | `read` | Contradictions and newer-than relationships |
 | `orgmemory_list_source_revisions` / `orgmemory_list_change_sets` | `read` | Source history and memory commits |
 | `orgmemory_list_skills` | `read` | Company skills and whether they are stale |
-| `orgmemory_list_work` / `orgmemory_get_work` | `read` | Memory Work packages |
+| `orgmemory_list_work` / `orgmemory_get_work` / `orgmemory_worker_activity` | `read` | Memory Work packages and per-worker activity |
 | `orgmemory_request_connector_action` | `write` | Ask to write to a connected tool; always waits for approval |
 | `orgmemory_list_connector_action_requests` | `read` | Those requests and their status |
 | `orgmemory_get_ingestion_job` | `read` | Status and results of a queued import |
@@ -52,6 +52,8 @@ A connector that was authorized with `read` only must be reconnected to get `wri
 List tools (`orgmemory_search_memories`, `orgmemory_list_*`, `runbook_list_*`) return one object, `{"items": [...], "count": n}`. Several MCP clients read only the first content block of a result, and a bare list arrives as one block per element. `orgmemory_list_work` items are summaries (`id`, `objective`, `worker`, `status`, timestamps, `brief`). `orgmemory_get_work` returns a compact packet by default: each citation keeps its title, path, short snippet, and score; up to 15 memory statements are included; and the 10 most recent events are returned with the total `event_count`. Pass `detail="full"` to `orgmemory_get_work` for the complete packet with full chunk text, every memory, the retrieval trace, and all events.
 
 `orgmemory_ask` also returns a compact result by default: the full answer, `answer_sufficient`, `confidence`, the trust level, every evidence citation's title, URL, and source ID with a short snippet and score, and up to 15 memory statements. It reports `evidence_count`, `memory_units_count`, and `memory_units_dropped`, and leaves out the retrieval trace and full chunk text. Pass `detail="full"` to `orgmemory_ask` for today's complete response.
+
+`orgmemory_worker_activity(project_id, worker="", limit=20)` returns a team feed instead of a bare list: `items` interleaves Memory Work (`kind: "work"`, `objective`, `status`, `worker`, `latest_event`) and reported outcomes (`kind: "outcome"`, `task`, `action`, `outcome`, `reason`, `target`, `observed_at`), newest first. It also returns `count`, `total`, `has_more`, and `workers`, where each worker has `succeeded`, `partial`, `failed`, and `open_work` counts. `worker` matches the worker field, a leading `[Tag]` such as `[DeepSeek]`, or an outcome actor; "DeepSeek" also finds "DeepSeek V4.1 Flash". Add `since` (ISO date or datetime) to start from a day or moment. Results are compact by default under the same 16 KB budget as `orgmemory_ask`: each item keeps its status, outcome, and worker names, while task, reason, and latest-event text shrink first. `items_dropped` is non-zero only when even a minimal page exceeds the budget, and `detail="full"` returns the complete text.
 
 Pass an optional `worker` name to `orgmemory_create_work` to track an assignment. With sufficient context, the work starts as `assigned` with a completed brief and waiting execution and verification steps. Report the execution step through `orgmemory_complete_work_step` to move to `in_review`, then report verification to move to `completed`. Reporting `{"outcome": "failed"}` for either step moves the work to `failed`. If you omit `worker`, a source-backed knowledge deliverable still completes when its brief is ready.
 
@@ -104,7 +106,7 @@ Hosted and self-hosted servers register the same catalog (the scopes are in
 | `orgmemory_list_source_revisions` | Inspect immutable source history |
 | `orgmemory_list_change_sets` | Inspect semantic memory commits and impacts |
 | `orgmemory_list_skills` | List current or stale skill specs |
-| `orgmemory_list_work` / `orgmemory_get_work` | Read source-backed work packages |
+| `orgmemory_list_work` / `orgmemory_get_work` / `orgmemory_worker_activity` | Read source-backed work packages and who did what |
 | `orgmemory_request_connector_action` | Ask to write to a connected tool — always waits for approval |
 | `orgmemory_list_connector_action_requests` | See those requests and their status |
 | `orgmemory_get_ingestion_job` | Status and results of an import queued by an ingest or upload tool |

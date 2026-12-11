@@ -5,12 +5,18 @@ A worker's activity is not in any document. It is in Memory Work items
 workers report after a briefing (``record_orgmemory_outcome``). This lane reads
 those records directly, so the answer lists real tasks with their status
 instead of guessing from files that only mention the name.
+
+The same records back the team activity feed (``GET /api/work/activity`` and
+``orgmemory_worker_activity``). That view needs pagination and per-worker
+counts, which the question lane does not, so both share the two queries below
+rather than keeping separate copies of the visibility rules.
 """
 
 from __future__ import annotations
 
 import json
 import re
+from datetime import UTC, datetime
 from typing import Any
 
 from app.core.database import rows
@@ -32,6 +38,12 @@ _STOPWORDS = frozenset(
 ITEM_LIMIT = 10
 OUTCOME_LIMIT = 10
 TEXT_LIMIT = 400
+# The feed caps a page, not the ledger; the question lane keeps its smaller lists.
+ACTIVITY_LIMIT = 200
+SCAN_LIMIT = 5000
+CLOSED_WORK_STATUSES = frozenset({"completed", "failed", "cancelled", "rejected"})
+WORKER_OUTCOMES = frozenset({"succeeded", "partial", "failed"})
+_WORKER_TAG_RE = re.compile(r"^\s*\[([^\]\n]{1,80})\]")
 
 
 def activity_subjects(query: str) -> list[str]:
@@ -64,47 +76,158 @@ def _tagged(subject: str, text: str) -> bool:
     return f"[{subject}]" in str(text or "").casefold()
 
 
+def _worker_tag(text: str) -> str:
+    """The leading worker tag, without brackets: "[DeepSeek V4] ..." -> "DeepSeek V4"."""
+    match = _WORKER_TAG_RE.match(str(text or ""))
+    return " ".join(match.group(1).split()) if match else ""
+
+
+def _worker_labels(kind: str, record: dict[str, Any]) -> list[str]:
+    """Every name this record attributes the work to, in display spelling."""
+    labels: list[str] = []
+    seen: set[str] = set()
+
+    def add(value: Any) -> None:
+        label = " ".join(str(value or "").split())
+        key = label.casefold()
+        if label and key not in seen:
+            seen.add(key)
+            labels.append(label)
+
+    if kind == "work":
+        add(record.get("worker"))
+        add(_worker_tag(record.get("objective") or ""))
+    else:
+        add(record.get("actor"))
+        add(_worker_tag(record.get("task") or ""))
+    return labels
+
+
+def _matches_worker(subject: str, labels: list[str], text: str) -> bool:
+    """Case-insensitive match against the field, a tag, or a versioned name.
+
+    ``_names`` requires a whole word boundary, so "DeepSeek" matches
+    "DeepSeek V4.1 Flash" without matching "DeepSeekish".
+    """
+    if _tagged(subject, text):
+        return True
+    return any(label.casefold() == subject or _names(subject, label) for label in labels)
+
+
+def _utc(value: Any) -> datetime | None:
+    try:
+        parsed = datetime.fromisoformat(str(value or "").replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return parsed.replace(tzinfo=UTC) if parsed.tzinfo is None else parsed.astimezone(UTC)
+
+
+def _parse_since(value: str) -> datetime | None:
+    raw = " ".join(str(value or "").split())
+    if not raw:
+        return None
+    parsed = _utc(raw)
+    if parsed is None:
+        raise ValueError("since must be an ISO 8601 date or datetime, e.g. 2026-12-01")
+    return parsed
+
+
+def _work_query(
+    project_ids: list[str],
+    allowed_team_ids: list[str] | None = None,
+    *,
+    worker: str = "",
+    limit: int = SCAN_LIMIT,
+) -> list[dict[str, Any]]:
+    """Visible Memory Work rows with their latest event, newest first."""
+    scopes = ScopeService()
+    project_set = set(project_ids)
+    project_sql, project_params = scopes.ids_sql("w.project_id", project_set)
+    visible_sql, visible_params = scopes.work_visibility_sql(allowed_team_ids, project_set)
+    clauses = [project_sql, visible_sql]
+    params: list[Any] = [*project_params, *visible_params]
+    if worker:
+        # A superset of the exact match below; SQL LIKE keeps the scan bounded
+        # while Python still applies the word-boundary rules.
+        like = f"%{worker}%"
+        clauses.append("(w.worker LIKE ? OR w.objective LIKE ?)")
+        params.extend((like, like))
+    params.append(max(1, int(limit)))
+    return rows(
+        "SELECT w.id,w.project_id,w.objective,w.status,w.worker,w.created_at,w.updated_at,"
+        "e.summary AS last_summary,e.event_type AS last_event_type,"
+        "e.created_at AS last_event_at FROM memory_work w "
+        "LEFT JOIN memory_work_events e ON e.id=("
+        "SELECT x.id FROM memory_work_events x WHERE x.work_id=w.id "
+        "ORDER BY x.created_at DESC,x.id DESC LIMIT 1) "
+        f"WHERE {' AND '.join(clauses)} ORDER BY w.updated_at DESC LIMIT ?",
+        tuple(params),
+    )
+
+
+def _outcome_query(
+    project_ids: list[str],
+    allowed_team_ids: list[str] | None = None,
+    *,
+    worker: str = "",
+    limit: int = SCAN_LIMIT,
+) -> list[dict[str, Any]]:
+    """Visible reported outcomes joined to their task and action, newest first."""
+    scopes = ScopeService()
+    project_sql, project_params = scopes.ids_sql("context_events.project_id", set(project_ids))
+    visible_sql, visible_params = scopes.context_visibility_sql(allowed_team_ids)
+    clauses = [project_sql, visible_sql]
+    params: list[Any] = [*project_params, *visible_params]
+    if worker:
+        like = f"%{worker}%"
+        clauses.append("(a.actor LIKE ? OR context_events.query LIKE ?)")
+        params.extend((like, like))
+    params.append(max(1, int(limit)))
+    return rows(
+        "SELECT o.id,o.outcome,o.reason,o.observed_at,a.action_type,a.target,a.actor,"
+        "context_events.query AS task,context_events.project_id AS project_id "
+        "FROM outcome_events o "
+        "JOIN context_events ON context_events.id=o.context_event_id "
+        "LEFT JOIN action_events a ON a.id=o.action_event_id "
+        f"WHERE {' AND '.join(clauses)} ORDER BY o.observed_at DESC LIMIT ?",
+        tuple(params),
+    )
+
+
 def _work_items(
     project_ids: list[str], subjects: list[str], allowed_team_ids: list[str] | None
 ) -> list[dict[str, Any]]:
-    scopes = ScopeService()
-    project_sql, project_params = scopes.ids_sql("w.project_id", set(project_ids))
-    visible_sql, visible_params = scopes.work_visibility_sql(allowed_team_ids, set(project_ids))
-    records = rows(
-        f"SELECT w.id,w.project_id,w.objective,w.status,w.worker,w.created_at,w.updated_at "
-        f"FROM memory_work w WHERE {project_sql} AND {visible_sql} "
-        "ORDER BY w.updated_at DESC LIMIT 200",
-        (*project_params, *visible_params),
-    )
     found = []
-    for record in records:
-        if any(
+    for record in _work_query(project_ids, allowed_team_ids, limit=200):
+        if not any(
             _names(subject, record["worker"]) or _tagged(subject, record["objective"])
             for subject in subjects
         ):
-            last = rows(
-                "SELECT summary FROM memory_work_events WHERE work_id=? "
-                "ORDER BY created_at DESC LIMIT 1",
-                (record["id"],),
-            )
-            found.append({**record, "last_event": last[0]["summary"] if last else ""})
+            continue
+        found.append(
+            {
+                "id": record["id"],
+                "project_id": record["project_id"],
+                "objective": record["objective"],
+                "status": record["status"],
+                "worker": record["worker"],
+                "created_at": record["created_at"],
+                "updated_at": record["updated_at"],
+                "last_event": record.get("last_summary") or "",
+            }
+        )
         if len(found) >= ITEM_LIMIT:
             break
     return found
 
 
-def _outcomes(project_ids: list[str], subjects: list[str]) -> list[dict[str, Any]]:
-    marks = ",".join("?" for _ in project_ids)
-    records = rows(
-        "SELECT o.id,o.outcome,o.reason,o.observed_at,a.action_type,a.target,a.actor,"
-        "c.query AS task,c.project_id FROM outcome_events o "
-        "JOIN context_events c ON c.id=o.context_event_id "
-        "LEFT JOIN action_events a ON a.id=o.action_event_id "
-        f"WHERE c.project_id IN ({marks}) ORDER BY o.observed_at DESC LIMIT 300",
-        tuple(project_ids),
-    )
+def _outcomes(
+    project_ids: list[str],
+    subjects: list[str],
+    allowed_team_ids: list[str] | None = None,
+) -> list[dict[str, Any]]:
     found = []
-    for record in records:
+    for record in _outcome_query(project_ids, allowed_team_ids, limit=300):
         if any(
             _tagged(subject, record["task"]) or _names(subject, record["actor"] or "")
             for subject in subjects
@@ -113,6 +236,142 @@ def _outcomes(project_ids: list[str], subjects: list[str]) -> list[dict[str, Any
         if len(found) >= OUTCOME_LIMIT:
             break
     return found
+
+
+def _work_item(record: dict[str, Any]) -> dict[str, Any]:
+    latest = (
+        {
+            "summary": record.get("last_summary") or "",
+            "event_type": record.get("last_event_type") or "",
+            "created_at": record.get("last_event_at") or "",
+        }
+        if record.get("last_summary")
+        else None
+    )
+    return {
+        "kind": "work",
+        "id": record["id"],
+        "project_id": record["project_id"],
+        "objective": record["objective"],
+        "status": record["status"],
+        "worker": record.get("worker") or "",
+        "workers": _worker_labels("work", record),
+        "created_at": record["created_at"],
+        "updated_at": record["updated_at"],
+        "latest_event": latest,
+    }
+
+
+def _outcome_item(record: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "kind": "outcome",
+        "id": record["id"],
+        "project_id": record["project_id"],
+        "task": record["task"],
+        "action": record.get("action_type") or "",
+        "outcome": record["outcome"],
+        "reason": record.get("reason") or "",
+        "target": record.get("target") or "",
+        "actor": record.get("actor") or "",
+        "workers": _worker_labels("outcome", record),
+        "observed_at": record["observed_at"],
+    }
+
+
+def _sort_key(item: dict[str, Any]) -> tuple[datetime, str, str]:
+    stamp = item["updated_at"] if item["kind"] == "work" else item["observed_at"]
+    return (_utc(stamp) or datetime.min.replace(tzinfo=UTC), item["kind"], item["id"])
+
+
+def _worker_counts(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Per-worker tally over the whole filtered feed, not just the page."""
+    totals: dict[str, dict[str, Any]] = {}
+    for item in items:
+        for label in item["workers"]:
+            key = label.casefold()
+            entry = totals.get(key)
+            if entry is None:
+                entry = totals[key] = {
+                    "worker": label,
+                    "succeeded": 0,
+                    "partial": 0,
+                    "failed": 0,
+                    "open_work": 0,
+                    "work_items": 0,
+                    "outcomes": 0,
+                }
+            if item["kind"] == "work":
+                entry["work_items"] += 1
+                if item["status"] not in CLOSED_WORK_STATUSES:
+                    entry["open_work"] += 1
+                elif item["status"] == "failed":
+                    entry["failed"] += 1
+            else:
+                entry["outcomes"] += 1
+                if item["outcome"] in WORKER_OUTCOMES:
+                    entry[item["outcome"]] += 1
+    return sorted(totals.values(), key=lambda entry: entry["worker"].casefold())
+
+
+def activity_timeline(
+    project_ids: list[str],
+    *,
+    worker: str = "",
+    since: str = "",
+    limit: int = 20,
+    offset: int = 0,
+    allowed_team_ids: list[str] | None = None,
+) -> dict[str, Any]:
+    """A workspace-visible team feed: Memory Work and reported outcomes, newest first.
+
+    ``worker`` matches the ``worker`` field, a leading ``[Tag]``, or an outcome
+    actor, so "DeepSeek" also finds "DeepSeek V4.1 Flash" and ``[DeepSeek]``.
+    Counts cover every matching item; ``items`` is only the requested page.
+    """
+    requested_worker = " ".join(str(worker or "").split())
+    subject = requested_worker.casefold()
+    cutoff = _parse_since(since)
+    limit = max(1, min(int(limit), ACTIVITY_LIMIT))
+    offset = max(0, int(offset))
+    page: dict[str, Any] = {
+        "worker": requested_worker,
+        "since": str(since or "").strip(),
+        "limit": limit,
+        "offset": offset,
+    }
+    if not project_ids:
+        return {**page, "count": 0, "total": 0, "has_more": False, "workers": [], "items": []}
+
+    items: list[dict[str, Any]] = []
+    for record in _work_query(project_ids, allowed_team_ids, worker=subject):
+        labels = _worker_labels("work", record)
+        if subject and not _matches_worker(subject, labels, record["objective"]):
+            continue
+        if cutoff and not _on_or_after(record["updated_at"], cutoff):
+            continue
+        items.append(_work_item(record))
+    for record in _outcome_query(project_ids, allowed_team_ids, worker=subject):
+        labels = _worker_labels("outcome", record)
+        if subject and not _matches_worker(subject, labels, record["task"]):
+            continue
+        if cutoff and not _on_or_after(record["observed_at"], cutoff):
+            continue
+        items.append(_outcome_item(record))
+    items.sort(key=_sort_key, reverse=True)
+    window = items[offset : offset + limit]
+    return {
+        **page,
+        "count": len(window),
+        "total": len(items),
+        "has_more": offset + len(window) < len(items),
+        "workers": _worker_counts(items),
+        "items": window,
+    }
+
+
+def _on_or_after(value: Any, cutoff: datetime) -> bool:
+    stamp = _utc(value)
+    return stamp is not None and stamp >= cutoff
 
 
 def work_activity_grounding(
@@ -126,7 +385,7 @@ def work_activity_grounding(
     if not subjects or not project_ids:
         return None
     items = _work_items(project_ids, subjects, allowed_team_ids)
-    outcomes = _outcomes(project_ids, subjects)
+    outcomes = _outcomes(project_ids, subjects, allowed_team_ids)
     if not items and not outcomes:
         return None
 

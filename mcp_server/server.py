@@ -412,6 +412,112 @@ def _compact_ask(result: dict[str, Any]) -> dict[str, Any]:
     return compact
 
 
+COMPACT_ACTIVITY_BYTES = 16 * 1024
+# Small enough that a default page always fits; text shrinks before items drop.
+_ACTIVITY_TEXT_STEPS = (400, 300, 240, 180, 120, 80, 40, 0)
+
+
+def _compact_worker_activity(result: dict[str, Any]) -> dict[str, Any]:
+    """Fit a team activity page into an agent context window.
+
+    Every item keeps its kind, id, status or outcome, and worker names; task,
+    reason, and latest-event text shrink first. Only a page that still exceeds
+    the budget loses its oldest items, and says so with ``items_dropped``.
+    """
+    items = [item for item in result.get("items") or [] if isinstance(item, dict)]
+    workers = [entry for entry in result.get("workers") or [] if isinstance(entry, dict)]
+
+    def clip(text: Any, limit: int) -> str:
+        value = " ".join(str(text or "").split())
+        if limit <= 0:
+            return ""
+        if len(value) <= limit:
+            return value
+        return value[: limit - 1].rstrip() + "…"
+
+    def size(value: Any) -> int:
+        return len(json.dumps(value, indent=2, ensure_ascii=False, default=str).encode("utf-8"))
+
+    compact_items: list[dict[str, Any]] = []
+    for item in items:
+        entry = {
+            "kind": item.get("kind", ""),
+            "id": item.get("id", ""),
+            "project_id": item.get("project_id", ""),
+            "workers": item.get("workers") or [],
+        }
+        if item.get("kind") == "work":
+            entry.update(
+                {
+                    "objective": "",
+                    "status": item.get("status", ""),
+                    "worker": item.get("worker", ""),
+                    "updated_at": item.get("updated_at", ""),
+                    "latest_event": "",
+                }
+            )
+        else:
+            entry.update(
+                {
+                    "task": "",
+                    "action": item.get("action", ""),
+                    "outcome": item.get("outcome", ""),
+                    "reason": "",
+                    "target": item.get("target", ""),
+                    "actor": item.get("actor", ""),
+                    "observed_at": item.get("observed_at", ""),
+                }
+            )
+        compact_items.append(entry)
+    texts = [
+        {
+            "objective": " ".join(str(item.get("objective") or "").split()),
+            "task": " ".join(str(item.get("task") or "").split()),
+            "reason": " ".join(str(item.get("reason") or "").split()),
+            "latest_event": " ".join(
+                str((item.get("latest_event") or {}).get("summary") or "").split()
+            ),
+        }
+        for item in items
+    ]
+    compact: dict[str, Any] = {
+        "project_id": result.get("project_id", ""),
+        "worker": result.get("worker", ""),
+        "since": result.get("since", ""),
+        "limit": result.get("limit", len(items)),
+        "offset": result.get("offset", 0),
+        "count": len(compact_items),
+        "total": result.get("total", len(items)),
+        "has_more": bool(result.get("has_more")),
+        "workers": [
+            {
+                "worker": entry.get("worker", ""),
+                "succeeded": entry.get("succeeded", 0),
+                "partial": entry.get("partial", 0),
+                "failed": entry.get("failed", 0),
+                "open_work": entry.get("open_work", 0),
+            }
+            for entry in workers
+        ],
+        "items": compact_items,
+        "items_dropped": 0,
+    }
+    for limit in _ACTIVITY_TEXT_STEPS:
+        for entry, raw in zip(compact_items, texts, strict=True):
+            for field, value in raw.items():
+                if field in entry:
+                    entry[field] = clip(value, limit)
+        if size(compact) <= COMPACT_ACTIVITY_BYTES:
+            return compact
+    # Last resort: keep the newest items rather than an unreadable packet.
+    while compact["items"] and size(compact) > COMPACT_ACTIVITY_BYTES:
+        compact["items"].pop()
+    compact["items_dropped"] = len(items) - len(compact["items"])
+    compact["count"] = len(compact["items"])
+    compact["has_more"] = bool(result.get("has_more")) or compact["items_dropped"] > 0
+    return compact
+
+
 @mcp.tool(annotations=READ_ONLY, meta={"orgmemory/toolKind": "read"})
 def orgmemory_ask(project_id: str, query: str, detail: str = "compact") -> dict:
     """Ask with current company memory; compact by default, ``detail="full"`` for everything.
@@ -518,6 +624,33 @@ def orgmemory_list_work(project_id: str = "", limit: int = 100) -> dict:
     """List Memory Work outcomes, including blocked, approval-ready, and completed work."""
     suffix = f"?limit={limit}" + (f"&project_id={project_id}" if project_id else "")
     return _listed([_work_summary(item) for item in call("GET", f"/api/work{suffix}")])
+
+
+@mcp.tool(annotations=READ_ONLY, meta={"orgmemory/toolKind": "read"})
+def orgmemory_worker_activity(
+    project_id: str,
+    worker: str = "",
+    limit: int = 20,
+    since: str = "",
+    detail: str = "compact",
+) -> dict:
+    """What each worker did: Memory Work items and reported outcomes, newest first.
+
+    ``worker`` matches the worker field, a leading ``[Tag]``, or an outcome actor,
+    so "DeepSeek" also finds "DeepSeek V4.1 Flash". Counts cover the whole feed.
+    Compact keeps every item's status and worker inside the same 16 KB budget as
+    ``orgmemory_ask``; ``detail="full"`` returns complete text.
+    """
+    if detail not in {"compact", "full"}:
+        raise ValueError("detail must be 'compact' or 'full'")
+    limit = max(1, min(int(limit), 200))
+    query = f"?limit={limit}&project_id={quote(project_id, safe='')}"
+    if worker:
+        query += f"&worker={quote(worker, safe='')}"
+    if since:
+        query += f"&since={quote(since, safe='')}"
+    result = call("GET", f"/api/work/activity{query}")
+    return _compact_worker_activity(result) if detail == "compact" else result
 
 
 @mcp.tool(annotations=READ_ONLY, meta={"orgmemory/toolKind": "read"})

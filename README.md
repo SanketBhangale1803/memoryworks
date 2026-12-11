@@ -483,6 +483,7 @@ orgmemory_list_connector_action_requests orgmemory_get_ingestion_job
 orgmemory_ingest_github_repo           orgmemory_ingest_slack_channel
 orgmemory_upload_source               orgmemory_compile_skill
 orgmemory_create_work                 orgmemory_complete_work_step
+orgmemory_worker_activity
 ```
 
 Importing sources, compiling skills, and creating or completing work require `write` scope. Imports return a job ID; poll `orgmemory_get_ingestion_job` for results. GitHub MCP imports accept only a GitHub repository URL or `owner/repo` slug. Approvals remain human-only in the web app; connector writes still require a human-approved request.

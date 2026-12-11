@@ -136,6 +136,7 @@ from app.outcomes.ledger import record_action_outcome
 from app.reliability import ChangeImpactService, OperationalAssertionService
 from app.retrieval import RetrievalService
 from app.retrieval.memory_search import rank as rank_memories
+from app.retrieval.work_activity import activity_timeline
 from app.runbooks import RunbookService
 from app.skills import get as get_learned_skill
 from app.skills import list_skills as list_learned_skills
@@ -3128,6 +3129,40 @@ def list_memory_work(
         visible_project_ids=_visible_project_ids(principal),
         allowed_team_ids=_principal_team_ids(principal),
     )
+
+
+@router.get("/work/activity")
+def get_work_activity(
+    project_id: str = "",
+    worker: str = "",
+    since: str = "",
+    limit: int = Query(20, ge=1, le=200),
+    offset: int = Query(0, ge=0),
+    authorization: str | None = Header(default=None),
+):
+    """What each worker did: work items and reported outcomes, newest first.
+
+    Workers come from the ``worker`` field, a leading ``[Tag]``, and the outcome
+    actor, so "DeepSeek" also finds "DeepSeek V4.1 Flash". Counts cover the whole
+    matching feed; ``items`` is one page, in ``offset``/``limit`` order.
+    """
+    principal = _authorize_workspace(authorization)
+    if project_id:
+        _authorize_project_for_principal(principal, project_id)
+        project_ids = [project_id]
+    else:
+        project_ids = sorted(_visible_project_ids(principal) or set())
+    try:
+        return activity_timeline(
+            project_ids,
+            worker=worker,
+            since=since,
+            limit=limit,
+            offset=offset,
+            allowed_team_ids=_principal_team_ids(principal),
+        )
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
 
 
 def _authorize_memory_work(work_id: str, authorization: str | None, *, write: bool = False):

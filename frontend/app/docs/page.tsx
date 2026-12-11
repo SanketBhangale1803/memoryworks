@@ -49,6 +49,7 @@ const hostedTools = [
   ["orgmemory_list_skills", "read", "Company skills and whether they are stale."],
   ["orgmemory_list_work", "read", "List Memory Work packages."],
   ["orgmemory_get_work", "read", "Read a source-backed work package."],
+  ["orgmemory_worker_activity", "read", "What each worker did: work items and reported outcomes."],
   ["orgmemory_request_connector_action", "write", "Request an external write; always waits for human approval."],
   ["orgmemory_list_connector_action_requests", "read", "Those requests and their status."],
   ["orgmemory_get_ingestion_job", "read", "Status and results of a queued import."],

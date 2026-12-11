@@ -47,6 +47,14 @@ export const DESTINATIONS: Destination[] = [
     keywords: ["handoff", "packet", "agent", "task", "brief", "memory work"],
   },
   {
+    href: "/activity",
+    title: "Team activity",
+    navLabel: "Activity",
+    summary: "What every worker did, from assigned work to the outcomes they reported.",
+    group: "Chat",
+    keywords: ["workers", "agents", "timeline", "tasks", "outcomes", "activity", "deepseek", "gpt"],
+  },
+  {
     href: "/loop",
     title: "What worked",
     summary: "Which answers people acted on, and which of those actually worked.",

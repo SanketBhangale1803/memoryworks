@@ -998,9 +998,9 @@ def test_route_authz_matrix(audit_state, route, case):
 
 
 def test_inventory_includes_every_scoped_route():
-    assert len(ROUTES) == 200
+    assert len(ROUTES) == 201
     assert {module: sum(r.endpoint.__module__ == module for r in ROUTES) for module in MODULES} == {
-        "app.api.routes": 160,
+        "app.api.routes": 161,
         "app.api.org_routes": 32,
         "app.auth.mcp_oauth": 8,
     }
