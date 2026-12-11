@@ -96,7 +96,7 @@ class ScaleClient:
             ]
             return "chunk vector", rows * 2
 
-        if sql.startswith("SELECT id, (") and "ORDER BY score DESC" in sql:
+        if sql.startswith("SELECT id, project_id, (") and "ORDER BY score DESC" in sql:
             return "sources", [{"id": item, "score": 1.0} for item in self.items[:limit]]
         if sql.startswith("MATCH {type:KnowledgeItem") or "thread_key IN" in sql:
             return (

@@ -94,7 +94,19 @@ def _removed_items(project_id: str) -> set[str]:
     }
 
 
+def _in_project(project_id: str, records: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Drop records whose own project_id differs from the one queried.
+
+    ArcadeDB 26.5.1 trusts its indexes: on 2026-12-11 a stale
+    KnowledgeChunk[project_id] index, left behind by deletes whose record
+    slots were reused, returned 284 chunks of another project for a
+    project-scoped query. The value on the record is the authority.
+    """
+    return [record for record in records if record.get("project_id", project_id) == project_id]
+
+
 def _without_removed(project_id: str, records: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    records = _in_project(project_id, records)
     removed = _removed_items(project_id)
     if not removed:
         return records
@@ -113,6 +125,8 @@ _RID_RE = re.compile(r"#\d+:\d+")
 # ArcadeDB 26.5.1 errors from a stale activation lookup index. On 2026-12-10
 # every chunk delete in production failed with NegativeArraySizeException until
 # the boolean-key embedding index was rebuilt.
+# Projects whose chunks were deleted since the last index drift check.
+_DRIFT_SUSPECTS: set[str] = set()
 _STALE_INDEX_ERRORS = ("NegativeArraySizeException", "BufferUnderflowException")
 _DIMENSION_MISMATCH = re.compile(r"does not match index dimension (\d+)")
 _ACTIVATION_CHUNKS_PER_ITEM = 8
@@ -491,10 +505,11 @@ class ArcadeDBGraphStore(GraphStore):
             )
             chunks = int((counted[0] if counted else {}).get("n") or 0)
             if chunks <= self.INLINE_DELETE_CHUNKS:
-                self._delete_repairing_indexes(
-                    "DELETE FROM KnowledgeChunk WHERE project_id=:project_id AND item_id=:item_id",
-                    params,
-                )
+                # Delete by checked RID, never by an indexed WHERE: see _owned_chunk_rids.
+                rids = self._owned_chunk_rids(project_id, item["id"], self.INLINE_DELETE_CHUNKS)
+                if rids:
+                    self._delete_repairing_indexes(f"DELETE FROM [{','.join(rids)}]")
+                    _DRIFT_SUSPECTS.add(project_id)
             else:
                 _queue_chunk_delete(project_id, item["id"], source_id, chunks)
         self.client.command(
@@ -600,7 +615,8 @@ class ArcadeDBGraphStore(GraphStore):
     CHUNK_FIELDS = (
         "id,text,source_type,source_title,source_url,service_names,metadata_json,"
         f"search_terms,{_EMBEDDING_PROJECTION},"
-        "embedding_model,embedding_version,content_hash,context_window,domain,subdomain,item_id"
+        "embedding_model,embedding_version,content_hash,context_window,domain,subdomain,item_id,"
+        "project_id"
     )
 
     def _load_chunks(self, project_id: str) -> list[dict[str, Any]]:
@@ -787,11 +803,11 @@ class ArcadeDBGraphStore(GraphStore):
             candidates = " AND (" + " OR ".join(matches) + ")"
         score = " + ".join(contributions)
         rows = self.client.query(
-            f"SELECT id, ({score}).asDouble() AS score FROM KnowledgeItem WHERE project_id=:project_id"
-            f"{ready}{candidates} ORDER BY score DESC LIMIT :limit",
+            f"SELECT id, project_id, ({score}).asDouble() AS score FROM KnowledgeItem "
+            f"WHERE project_id=:project_id{ready}{candidates} ORDER BY score DESC LIMIT :limit",
             params,
         )
-        return [(str(row["id"]), float(row["score"])) for row in rows]
+        return [(str(row["id"]), float(row["score"])) for row in _in_project(project_id, rows)]
 
     def neighbour_items(
         self, project_id: str, item_ids: list[str], *, limit: int = 10
@@ -803,7 +819,7 @@ class ArcadeDBGraphStore(GraphStore):
         scoped = "{where:(project_id=:project_id)}"
         end = (
             "{as:item,where:(project_id=:project_id AND id NOT IN :excluded)} "
-            "RETURN DISTINCT item.id AS id LIMIT :limit"
+            "RETURN DISTINCT item.id AS id, item.project_id AS project_id LIMIT :limit"
         )
         shared = (
             "'FILE_IMPORTS_MODULE','FILE_MENTIONS_SERVICE','SERVICE_DEFINED_IN_FILE',"
@@ -825,7 +841,8 @@ class ArcadeDBGraphStore(GraphStore):
         # Slack stores a reply's parent timestamp in the item's metadata. The
         # indexed thread key connects replies and their root within a channel.
         thread_query = (
-            "SELECT id FROM KnowledgeItem WHERE project_id=:project_id AND id NOT IN :excluded "
+            "SELECT id, project_id FROM KnowledgeItem WHERE project_id=:project_id "
+            "AND id NOT IN :excluded "
             "AND thread_key IN (SELECT thread_key FROM KnowledgeItem WHERE id IN :item_ids "
             "AND project_id=:project_id AND thread_key IS NOT NULL) LIMIT :limit"
         )
@@ -834,7 +851,7 @@ class ArcadeDBGraphStore(GraphStore):
             rows = self.client.query(
                 query, {**params, "excluded": item_ids + found, "limit": limit - len(found)}
             )
-            found.extend(str(row["id"]) for row in rows)
+            found.extend(str(row["id"]) for row in _in_project(project_id, rows))
             if len(found) >= limit:
                 break
         return found
@@ -869,7 +886,7 @@ class ArcadeDBGraphStore(GraphStore):
                     "limit": self.CHUNK_PAGE,
                 },
             )
-            records.extend(self._activation_chunks(page))
+            records.extend(self._activation_chunks(_in_project(project_id, page)))
             if len(page) < self.CHUNK_PAGE:
                 return records
 
@@ -904,7 +921,7 @@ class ArcadeDBGraphStore(GraphStore):
                 "limit": len(ids) * _ACTIVATION_CHUNKS_PER_ITEM,
             },
         )
-        return self._activation_chunks(rows)
+        return self._activation_chunks(_without_removed(project_id, rows))
 
     def nearest_chunks(
         self, project_id: str, query_embedding: list[float], *, limit: int = 50
@@ -915,7 +932,9 @@ class ArcadeDBGraphStore(GraphStore):
         params: dict[str, Any] = {"project_id": project_id, "limit": limit}
         select = f"SELECT {self.CHUNK_FIELDS} FROM KnowledgeChunk WHERE project_id=:project_id"
         if not any(query_embedding):
-            return self._activation_chunks(self.client.query(select + " LIMIT :limit", params))
+            return self._activation_chunks(
+                _without_removed(project_id, self.client.query(select + " LIMIT :limit", params))
+            )
         if len(query_embedding) != dimensions:
             return []
         params.update(dimensions=dimensions, query_vector=query_embedding)
@@ -1398,32 +1417,61 @@ class ArcadeDBGraphStore(GraphStore):
             self._rebuild_activation_indexes()
             self.client.command(command, params)
 
+    INDEX_DRIFT_SAMPLE = 5000
+
+    def repair_index_drift(self, project_ids: list[str]) -> list[str]:
+        """Rebuild the knowledge indexes if a project-scoped lookup returns other records.
+
+        Returns the projects whose lookups drifted. A rebuild of 14 indexes over
+        16k chunks took ~15 s in production on 2026-12-11.
+        """
+        drifted = []
+        for project_id in project_ids:
+            for node_type in ("KnowledgeChunk", "KnowledgeItem"):
+                rows = self.client.query(
+                    f"SELECT project_id FROM {node_type} WHERE project_id=:project_id "
+                    "LIMIT :limit",
+                    {"project_id": project_id, "limit": self.INDEX_DRIFT_SAMPLE},
+                )
+                if any(row.get("project_id") != project_id for row in rows):
+                    drifted.append(project_id)
+                    break
+        if drifted:
+            logger.error("ArcadeDB index drift in %s; rebuilding knowledge indexes", drifted)
+            for node_type in ("KnowledgeChunk", "KnowledgeItem"):
+                for index in self.client.query(
+                    f"SELECT name FROM schema:indexes WHERE typeName='{node_type}'"
+                ):
+                    name = str(index.get("name") or "")
+                    if not name.startswith(f"{node_type}["):
+                        continue
+                    try:
+                        self.client.command(f"REBUILD INDEX `{name}`")
+                    except ArcadeDBError:
+                        logger.exception("ArcadeDB could not rebuild %s", name)
+        return drifted
+
     def collect_removed_chunks(self) -> int:
         """Free the chunks of deleted sources in small batches; returns chunks freed."""
         from app.core.database import connect, rows
 
         freed = 0
+        touched: set[str] = set(_DRIFT_SUSPECTS)
+        _DRIFT_SUSPECTS.clear()
         for pending in rows(
             "SELECT project_id,item_id FROM graph_pending_deletes ORDER BY created_at"
         ):
-            params = {"project_id": pending["project_id"], "item_id": pending["item_id"]}
             while True:
                 activity.wait_for_answers(settings.connector_sync_yield_to_answers_seconds)
                 started = monotonic()
-                rids = [
-                    str(row["rid"])
-                    for row in self.client.query(
-                        "SELECT @rid AS rid FROM KnowledgeChunk "
-                        "WHERE project_id=:project_id AND item_id=:item_id LIMIT :limit",
-                        {**params, "limit": self.CHUNK_DELETE_BATCH},
-                    )
-                ]
+                rids = self._owned_chunk_rids(
+                    pending["project_id"], pending["item_id"], self.CHUNK_DELETE_BATCH
+                )
                 if not rids:
                     break
-                if not all(_RID_RE.fullmatch(rid) for rid in rids):
-                    raise ArcadeDBError("unexpected record id in chunk delete batch")
                 self._delete_repairing_indexes(f"DELETE FROM [{','.join(rids)}]")
                 freed += len(rids)
+                touched.add(pending["project_id"])
                 logger.info(
                     "ArcadeDB freed %d chunks of removed item %s", len(rids), pending["item_id"]
                 )
@@ -1433,7 +1481,38 @@ class ArcadeDBGraphStore(GraphStore):
                     "DELETE FROM graph_pending_deletes WHERE project_id=? AND item_id=?",
                     (pending["project_id"], pending["item_id"]),
                 )
+        if touched:
+            # Deletes are what leave stale index entries behind (see _in_project).
+            self.repair_index_drift(sorted(touched))
         return freed
+
+    def _owned_chunk_rids(self, project_id: str, item_id: str, limit: int) -> list[str]:
+        """RIDs of this item's chunks, checked against each record's own values.
+
+        A stale index can answer a project-scoped query with another project's
+        records; deleting those would destroy someone else's data.
+        """
+        rows = self.client.query(
+            "SELECT @rid AS rid, project_id, item_id FROM KnowledgeChunk "
+            "WHERE project_id=:project_id AND item_id=:item_id LIMIT :limit",
+            {"project_id": project_id, "item_id": item_id, "limit": limit},
+        )
+        rids = [
+            str(row["rid"])
+            for row in rows
+            if row.get("project_id") == project_id and row.get("item_id") == item_id
+        ]
+        if len(rids) < len(rows):
+            _DRIFT_SUSPECTS.add(project_id)
+            logger.error(
+                "ArcadeDB returned %d foreign chunks for %s/%s; skipped them",
+                len(rows) - len(rids),
+                project_id,
+                item_id,
+            )
+        if not all(_RID_RE.fullmatch(rid) for rid in rids):
+            raise ArcadeDBError("unexpected record id in chunk delete batch")
+        return rids
 
     def list_nodes(
         self,

@@ -595,8 +595,11 @@ def test_large_source_leaves_search_at_once_and_the_worker_frees_its_chunks(grap
                 return [{"id": "item_big"}]
             if "count(*)" in command:
                 return [{"n": len(self.remaining)}]
-            if command.startswith("SELECT @rid AS rid FROM KnowledgeChunk"):
-                return [{"rid": rid} for rid in self.remaining[: params["limit"]]]
+            if command.startswith("SELECT @rid AS rid, project_id, item_id FROM KnowledgeChunk"):
+                return [
+                    {"rid": rid, "project_id": "p", "item_id": "item_big"}
+                    for rid in self.remaining[: params["limit"]]
+                ]
             return []
 
         def command(self, command, params=None, language="sql"):
@@ -627,13 +630,19 @@ def test_large_source_leaves_search_at_once_and_the_worker_frees_its_chunks(grap
 
 def test_small_source_is_deleted_inline(graph):
     client = FakeClient(
-        {"SELECT id FROM KnowledgeItem": [{"id": "item_small"}], "count(*)": [{"n": 3}]}
+        {
+            "SELECT id FROM KnowledgeItem": [{"id": "item_small"}],
+            "count(*)": [{"n": 3}],
+            "SELECT @rid AS rid, project_id, item_id": [
+                {"rid": f"#1:{n}", "project_id": "p", "item_id": "item_small"} for n in range(3)
+            ],
+        }
     )
     store = _activation_store(client)
     store.delete_source_knowledge("p", "doc:small", "doc")
 
     sent = [command for command, _, _ in client.commands]
-    assert any(command.startswith("DELETE FROM KnowledgeChunk") for command in sent)
+    assert "DELETE FROM [#1:0,#1:1,#1:2]" in sent
     assert arcadedb_store._removed_items("p") == set()
 
 
@@ -644,7 +653,7 @@ def test_chunk_delete_rebuilds_stale_indexes_and_retries(graph):
         failed = False
 
         def command(self, command, params=None, language="sql"):
-            if command.startswith("DELETE FROM KnowledgeChunk") and not self.failed:
+            if command.startswith("DELETE FROM [") and not self.failed:
                 self.failed = True
                 raise ArcadeDBError(
                     'ArcadeDB 500: {"exception":"java.lang.NegativeArraySizeException"}'
@@ -652,7 +661,13 @@ def test_chunk_delete_rebuilds_stale_indexes_and_retries(graph):
             return super().command(command, params, language)
 
     client = StaleIndexClient(
-        {"SELECT id FROM KnowledgeItem": [{"id": "item_small"}], "count(*)": [{"n": 3}]}
+        {
+            "SELECT id FROM KnowledgeItem": [{"id": "item_small"}],
+            "count(*)": [{"n": 3}],
+            "SELECT @rid AS rid, project_id, item_id": [
+                {"rid": f"#1:{n}", "project_id": "p", "item_id": "item_small"} for n in range(3)
+            ],
+        }
     )
     store = _activation_store(client)
     store.delete_source_knowledge("p", "doc:small", "doc")
@@ -661,23 +676,59 @@ def test_chunk_delete_rebuilds_stale_indexes_and_retries(graph):
     rebuilds = [command for command in sent if command.startswith("REBUILD INDEX")]
     assert len(rebuilds) == len(arcadedb_store.ACTIVATION_LOOKUP_INDEXES)
     assert sent.index(rebuilds[-1]) < next(
-        i for i, command in enumerate(sent) if command.startswith("DELETE FROM KnowledgeChunk")
+        i for i, command in enumerate(sent) if command.startswith("DELETE FROM [")
     )
 
 
 def test_unrelated_delete_errors_are_not_retried(graph):
     class BrokenClient(FakeClient):
         def command(self, command, params=None, language="sql"):
-            if command.startswith("DELETE FROM KnowledgeChunk"):
+            if command.startswith("DELETE FROM ["):
                 raise ArcadeDBError("ArcadeDB 500: syntax error")
             return super().command(command, params, language)
 
     client = BrokenClient(
-        {"SELECT id FROM KnowledgeItem": [{"id": "item_small"}], "count(*)": [{"n": 3}]}
+        {
+            "SELECT id FROM KnowledgeItem": [{"id": "item_small"}],
+            "count(*)": [{"n": 3}],
+            "SELECT @rid AS rid, project_id, item_id": [
+                {"rid": f"#1:{n}", "project_id": "p", "item_id": "item_small"} for n in range(3)
+            ],
+        }
     )
     with pytest.raises(ArcadeDBError):
         _activation_store(client).delete_source_knowledge("p", "doc:small", "doc")
     assert not any(command.startswith("REBUILD INDEX") for command, _, _ in client.commands)
+
+
+def test_stale_index_never_leaks_or_deletes_another_projects_chunks(graph):
+    """On 2026-12-11 a stale project_id index returned another project's chunks."""
+    foreign = {"rid": "#1:9", "project_id": "other", "item_id": "item_small"}
+    own = {"rid": "#1:1", "project_id": "p", "item_id": "item_small"}
+    client = FakeClient(
+        {
+            "SELECT id FROM KnowledgeItem": [{"id": "item_small"}],
+            "count(*)": [{"n": 2}],
+            "SELECT @rid AS rid, project_id, item_id": [own, foreign],
+            "SELECT project_id FROM KnowledgeChunk": [{"project_id": "p"}, {"project_id": "other"}],
+        }
+    )
+    store = _activation_store(client)
+    store.delete_source_knowledge("p", "doc:small", "doc")
+
+    sent = [command for command, _, _ in client.commands]
+    assert "DELETE FROM [#1:1]" in sent
+    assert not any("#1:9" in command for command in sent)
+    assert arcadedb_store._in_project("p", [own, foreign]) == [own]
+
+    # The next collection pass sees the drift and rebuilds the knowledge indexes.
+    client.query_results["SELECT name FROM schema:indexes"] = [
+        {"name": "KnowledgeChunk[project_id]"},
+        {"name": "KnowledgeChunk_0_123"},
+    ]
+    store.collect_removed_chunks()
+    assert "REBUILD INDEX `KnowledgeChunk[project_id]`" in [c for c, _, _ in client.commands]
+    assert not any("KnowledgeChunk_0_123" in c for c, _, _ in client.commands)
 
 
 def test_activation_on_never_builds_a_whole_project_index(monkeypatch):
