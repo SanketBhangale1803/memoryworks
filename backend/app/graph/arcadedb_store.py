@@ -115,6 +115,11 @@ _RID_RE = re.compile(r"#\d+:\d+")
 # the boolean-key embedding index was rebuilt.
 _STALE_INDEX_ERRORS = ("NegativeArraySizeException", "BufferUnderflowException")
 _DIMENSION_MISMATCH = re.compile(r"does not match index dimension (\d+)")
+_ACTIVATION_CHUNKS_PER_ITEM = 8
+_VECTOR_SCOPE_LIMIT = 4_096
+_VECTOR_OVERFETCH = 4
+_GRAPH_LIST_LIMIT = 1_000
+_TRACE_EDGE_LIMIT = 120
 
 
 def _read_embedding(value: Any) -> list[float]:
@@ -599,6 +604,8 @@ class ArcadeDBGraphStore(GraphStore):
     )
 
     def _load_chunks(self, project_id: str) -> list[dict[str, Any]]:
+        if _activation_on():
+            raise RuntimeError("Full chunk loads are disabled with HCAG activation")
         limit = settings.graph_index_max_project_chunks
         version = project_version(project_id)
         known = self._too_large.get(project_id)
@@ -627,6 +634,8 @@ class ArcadeDBGraphStore(GraphStore):
 
     def _prepared(self, project_id: str) -> PreparedChunks:
         """The project's chunks, loaded once per change and shared (app.graph.project_index)."""
+        if _activation_on():
+            raise RuntimeError("Full project indexes are disabled with HCAG activation")
         return project_indexes.get(project_id, lambda: self._load_chunks(project_id), _tokens)
 
     def retrieve_context(
@@ -665,14 +674,40 @@ class ArcadeDBGraphStore(GraphStore):
         self, node_type: str, field: str, dimensions: str, projection: str, params: dict[str, Any]
     ) -> list[dict[str, Any]]:
         scope = f"project_id=:project_id AND {dimensions}=:dimensions AND {field}_has_norm=true"
-        # Pass the project RID allowlist into the index itself. A WHERE after a
-        # global top-K would starve small projects and could lose every match.
-        return self.client.query(
-            f"SELECT {projection} FROM (SELECT expand(vectorNeighbors('{node_type}[{field}]', "
-            f":query_vector, :limit, {{filter: (SELECT @rid FROM {node_type} WHERE {scope}).@rid}}))) "
-            f"WHERE {scope} ORDER BY distance LIMIT :limit",
-            params,
+        index = f"'{node_type}[{field}]'"
+        prefix = f"SELECT {projection} FROM (SELECT expand(vectorNeighbors({index}, :query_vector, "
+        suffix = f"))) WHERE {scope} ORDER BY distance LIMIT :limit"
+        if not _activation_on():
+            return self.client.query(
+                prefix
+                + f":limit, {{filter: (SELECT @rid FROM {node_type} WHERE {scope}).@rid}}"
+                + suffix,
+                params,
+            )
+
+        # The index takes a list of RIDs, so cap its project allowlist too. A
+        # bounded global probe can recover chunks outside that list. Both lanes
+        # enforce project scope in SQL before returning records to the client.
+        scoped = (
+            prefix
+            + f":limit, {{filter: (SELECT @rid FROM {node_type} WHERE {scope} LIMIT :scope_limit).@rid}}"
+            + suffix
         )
+        broad = prefix + ":overfetch" + suffix
+        limit = params["limit"]
+        rows = self.client.query(
+            f"SELECT expand(unionAll(({scoped}), ({broad}))) LIMIT :merged_limit",
+            {
+                **params,
+                "scope_limit": _VECTOR_SCOPE_LIMIT,
+                "overfetch": limit * _VECTOR_OVERFETCH,
+                "merged_limit": limit * 2,
+            },
+        )
+        by_id: dict[str, dict[str, Any]] = {}
+        for row in sorted(rows, key=lambda row: row["distance"]):
+            by_id.setdefault(row["id"], row)
+        return list(by_id.values())[:limit]
 
     def activate_sources(
         self,
@@ -727,7 +762,7 @@ class ArcadeDBGraphStore(GraphStore):
                 "KnowledgeItem",
                 "centroid",
                 "centroid_dimensions",
-                "id",
+                "id,distance",
                 {
                     **params,
                     "query_vector": vector if vector_weight > 0 else [-value for value in vector],
@@ -816,6 +851,8 @@ class ArcadeDBGraphStore(GraphStore):
         ]
 
     def chunks_for_items(self, project_id: str, item_ids: list[str]) -> list[dict[str, Any]]:
+        if _activation_on():
+            return self.activation_chunks_for_items(project_id, item_ids)
         removed = _removed_items(project_id)
         item_ids = [item_id for item_id in item_ids if item_id not in removed]
         if not item_ids:
@@ -835,6 +872,39 @@ class ArcadeDBGraphStore(GraphStore):
             records.extend(self._activation_chunks(page))
             if len(page) < self.CHUNK_PAGE:
                 return records
+
+    def activation_chunks_for_items(
+        self, project_id: str, item_ids: list[str]
+    ) -> list[dict[str, Any]]:
+        from .activation import NEIGHBOUR_LIMIT, SOURCE_LIMIT
+
+        if not item_ids:
+            return []
+        removed = _removed_items(project_id)
+        ids = list(dict.fromkeys(item_id for item_id in item_ids if item_id not in removed))[
+            : SOURCE_LIMIT + NEIGHBOUR_LIMIT
+        ]
+        if not ids:
+            return []
+        item_params = {f"item{index}": item_id for index, item_id in enumerate(ids)}
+        # Bound each index lookup before projecting text and vectors, so one
+        # large source cannot crowd out the other activated items.
+        selects = [
+            f"(SELECT {self.CHUNK_FIELDS} FROM (SELECT FROM KnowledgeChunk "
+            f"WHERE item_id=:{param} LIMIT :per_item) WHERE project_id=:project_id LIMIT :per_item)"
+            for param in item_params
+        ]
+        selection = selects[0] if len(selects) == 1 else f"unionAll({', '.join(selects)})"
+        rows = self.client.query(
+            f"SELECT expand({selection}) LIMIT :limit",
+            {
+                **item_params,
+                "project_id": project_id,
+                "per_item": _ACTIVATION_CHUNKS_PER_ITEM,
+                "limit": len(ids) * _ACTIVATION_CHUNKS_PER_ITEM,
+            },
+        )
+        return self._activation_chunks(rows)
 
     def nearest_chunks(
         self, project_id: str, query_embedding: list[float], *, limit: int = 50
@@ -1035,8 +1105,21 @@ class ArcadeDBGraphStore(GraphStore):
         if not chunk_ids:
             return []
         try:
+            if _activation_on():
+                return self.client.query(
+                    "SELECT @out.id AS chunk_id,@type AS relationship,@in.id AS target_id "
+                    "FROM (SELECT expand(outE()) FROM (SELECT FROM KnowledgeChunk "
+                    "WHERE id IN :chunk_ids LIMIT :seed_limit) WHERE project_id=:project_id) LIMIT :limit",
+                    {
+                        "project_id": project_id,
+                        "chunk_ids": chunk_ids,
+                        "seed_limit": len(chunk_ids),
+                        "limit": _TRACE_EDGE_LIMIT,
+                    },
+                )
             result = self.client.query(
-                "MATCH (c:KnowledgeChunk)-[r]->(n) WHERE c.project_id=$project_id AND c.id IN $chunk_ids RETURN c.id AS chunk_id, type(r) AS relationship, n.id AS target_id",
+                "MATCH (c:KnowledgeChunk)-[r]->(n) WHERE c.project_id=$project_id AND c.id IN $chunk_ids "
+                "RETURN c.id AS chunk_id, type(r) AS relationship, n.id AS target_id",
                 {"project_id": project_id, "chunk_ids": chunk_ids},
                 language="cypher",
             )
@@ -1359,6 +1442,12 @@ class ArcadeDBGraphStore(GraphStore):
         limit: int = 200,
         exclude: set[str] | None = None,
     ) -> list[dict[str, Any]]:
+        if limit <= 0:
+            return []
+        # Typed knowledge listings are also used by the legacy index sanitizer.
+        # A smaller implicit limit would silently leave some records unscrubbed.
+        if _activation_on() and node_type not in {"KnowledgeItem", "KnowledgeChunk"}:
+            limit = min(limit, _GRAPH_LIST_LIMIT)
         types = [node_type] if node_type else PROJECT_SCOPED_VERTEX_TYPES
         if exclude:
             types = [vertex_type for vertex_type in types if vertex_type not in exclude]
@@ -1366,10 +1455,11 @@ class ArcadeDBGraphStore(GraphStore):
         for vertex_type in types:
             if vertex_type not in VERTEX_TYPES:
                 continue
+            remaining = limit - len(output)
             if vertex_type == "Project":
                 records = self.client.query(
                     "SELECT FROM Project WHERE id=:project_id LIMIT :limit",
-                    {"project_id": project_id, "limit": limit},
+                    {"project_id": project_id, "limit": remaining},
                 )
             else:
                 fields = (
@@ -1379,7 +1469,7 @@ class ArcadeDBGraphStore(GraphStore):
                 )
                 records = self.client.query(
                     f"SELECT {fields}FROM {vertex_type} WHERE project_id=:project_id LIMIT :limit",
-                    {"project_id": project_id, "limit": limit},
+                    {"project_id": project_id, "limit": remaining},
                 )
             for record in records:
                 record = dict(record)
@@ -1408,6 +1498,8 @@ class ArcadeDBGraphStore(GraphStore):
             return []
         if limit <= 0:
             return []
+        if _activation_on():
+            limit = min(limit, _GRAPH_LIST_LIMIT)
 
         if vertex_types is not None:
             sources = [(vt, key) for vt, key in _PROJECT_EDGE_SOURCES if vt in vertex_types]

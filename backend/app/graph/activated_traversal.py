@@ -23,6 +23,7 @@ FRONTIER_LIMIT = 200
 NODE_LIMIT = 2_000
 # Parallel edges and edges back to visited vertices can outnumber new vertices.
 EDGE_ROWS_PER_HOP = 2_000
+_EDGES_PER_HIT = 16
 _SEEDS_PER_WALK = 24  # find_traversal_hits caps the number of starting nodes.
 _RELATIONSHIPS_SQL = ",".join(f"'{name}'" for name in sorted(CONTEXT_RELATIONSHIPS))
 
@@ -51,6 +52,9 @@ def traverse_activated(
     nodes = seeds.copy()
     edges: dict[tuple[str, str, str], None] = {}
     frontier = list(seeds)
+    # High-degree services and windows can exhaust the answer's row budget
+    # even when they add few vertices. Keep headroom at each hop for evidence.
+    edge_limit = min(EDGE_ROWS_PER_HOP, max(FRONTIER_LIMIT, limit * _EDGES_PER_HIT))
     for hop in range(1, max_hops + 1):
         if not frontier:
             break
@@ -61,12 +65,12 @@ def traverse_activated(
                 FRONTIER_LIMIT,
                 hop,
             )
-        rows = _incident_edges(store, project_id, frontier[:FRONTIER_LIMIT])
-        if len(rows) == EDGE_ROWS_PER_HOP:
+        rows = _incident_edges(store, project_id, frontier[:FRONTIER_LIMIT], edge_limit)
+        if len(rows) == edge_limit:
             logger.info(
                 "HCAG traversal edge rows capped for project %s at %d on hop %d",
                 project_id,
-                EDGE_ROWS_PER_HOP,
+                edge_limit,
                 hop,
             )
 
@@ -123,7 +127,7 @@ def _seed_vertices(
 
 
 def _incident_edges(
-    store: ArcadeDBGraphStore, project_id: str, frontier: list[str]
+    store: ArcadeDBGraphStore, project_id: str, frontier: list[str], limit: int
 ) -> list[dict[str, Any]]:
     if not all(_RID_RE.fullmatch(rid) for rid in frontier):
         raise ArcadeDBError("unexpected record ID in activated traversal frontier")
@@ -136,7 +140,7 @@ def _incident_edges(
         "WHERE (@out.project_id=:project_id OR (@out.@type='Project' AND @out.id=:project_id)) "
         "AND (@in.project_id=:project_id OR (@in.@type='Project' AND @in.id=:project_id)) "
         "LIMIT :limit",
-        {"project_id": project_id, "limit": EDGE_ROWS_PER_HOP},
+        {"project_id": project_id, "limit": limit},
     )
 
 
