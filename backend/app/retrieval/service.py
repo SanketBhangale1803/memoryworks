@@ -19,6 +19,7 @@ from app.core.activity import answering
 from app.core.config import settings
 from app.core.database import decode, rows
 from app.governance import ScopeService
+from app.graph.arcade_client import ArcadeDBError
 from app.graph.base import GraphEvidence
 from app.graph.graph_explainer import explain_paths
 from app.graph.graph_ranker import query_intent
@@ -48,11 +49,14 @@ from .deliberation import deliberate
 from .handoff import build_handoff
 from .hypotheses import extract_hypotheses
 from .inventory import inventory_reply, is_inventory_question
+from .memory_search import explanation_subject_terms, source_matches_explanation
 from .memory_search import query_terms as memory_query_terms
 from .memory_search import tokens as memory_tokens
 from .reasoner import (
     DECISION_REASON_RE,
     answer_intent,
+    asks_for_memory_explanation,
+    cited_answer_is_valid,
     decision_ownership_excerpt,
     evidence_answer,
     stream_llm_answer,
@@ -277,7 +281,9 @@ class RetrievalService:
             memory_grounding = belief_grounding or (
                 None
                 if answer_shape in source_sweep_intents
-                else self._ground_from_memories(project_id, query, current_memories, memory_service)
+                else self._ground_from_memories(
+                    project_id, query, current_memories, model_provider=model_provider
+                )
             )
         if status_grounding:
             grounded, evidence, searched_projects = status_grounding, [], []
@@ -432,6 +438,18 @@ class RetrievalService:
                 selected_memories = [
                     memory for memory in selected_memories if memory["id"] in supporting_ids
                 ]
+            elif not grounded.get("memory_layer"):
+                grounded, selected_memories = self._answer_from_memories(
+                    project_id,
+                    query,
+                    evidence,
+                    selected_memories,
+                    memory_service,
+                    route,
+                    model_provider,
+                    allowed_team_ids,
+                    on_event,
+                )
         step("Checking the answer against its sources")
         grounded = validate_grounded_answer(query, grounded, evidence)
         # Company memory holding nothing is only a refusal when the question was
@@ -602,7 +620,7 @@ class RetrievalService:
             result["answer_kind"] = "clarification"
         if not grounded["sufficient"]:
             selected_memories = []
-        elif not selected_memories:
+        elif not selected_memories and not memory_grounding:
             evidence_source_ids = {str(item.metadata.get("source_id") or "") for item in evidence}
             selected_memories = [
                 memory
@@ -625,6 +643,12 @@ class RetrievalService:
         # Report only the disagreements behind this answer, not every conflict in
         # the project: a general-knowledge answer has none.
         answer_memory_ids = {memory["id"] for memory in selected_memories}
+        if memory_grounding:
+            result["updates"] = [
+                item
+                for item in result["updates"]
+                if item.get("from_memory_id") in answer_memory_ids
+            ]
         result["conflicts"] = [
             item
             for item in result["conflicts"]
@@ -1177,7 +1201,8 @@ class RetrievalService:
         project_id: str,
         query: str,
         memories: list[dict[str, Any]],
-        memory_service: CompanyMemoryService,
+        *,
+        model_provider: str | None = None,
     ) -> tuple[dict[str, Any], list[GraphEvidence], list[dict[str, Any]]] | None:
         """Prefer atomic memory for direct organizational-memory questions.
 
@@ -1197,6 +1222,9 @@ class RetrievalService:
             return None
         lowered = " ".join(query.casefold().replace("-", " ").split())
         asks_owner = intent == "entity_ownership"
+        explains = not asks_owner and asks_for_memory_explanation(query)
+        explanation_terms = explanation_subject_terms(query) if explains else set()
+        explanation_query_terms = set(memory_query_terms(query)) if explains else set()
         memory_question = asks_owner or any(
             marker in lowered
             for marker in (
@@ -1255,6 +1283,17 @@ class RetrievalService:
         query_terms = {
             token for token in re.findall(r"[a-z][a-z0-9_]{2,}", lowered) if token not in stop
         }
+        subject_terms = query_terms - {
+            "policy",
+            "decision",
+            "decided",
+            "owner",
+            "ownership",
+            "dependency",
+            "configuration",
+            "config",
+            "convention",
+        }
         type_markers = {
             "policy": ("policy", "must", "allowed", "prohibited"),
             "decision": ("decision", "decided", "chose", "changed"),
@@ -1280,6 +1319,15 @@ class RetrievalService:
                 if not ownership_terms.issubset(memory_tokens(searchable)):
                     continue
                 overlap = len(ownership_terms)
+            elif explains:
+                subject = memory_tokens(str(memory.get("subject") or ""))
+                scope = memory_tokens(str((memory.get("scope") or {}).get("service") or ""))
+                content_terms = memory_tokens(searchable)
+                overlap = len(explanation_query_terms & content_terms) + len(
+                    explanation_terms & (subject | scope)
+                )
+                if explanation_terms and not explanation_terms & (content_terms | scope):
+                    continue
             else:
                 overlap = sum(term in searchable for term in query_terms)
             type_bonus = (
@@ -1291,19 +1339,9 @@ class RetrievalService:
             # unrelated memory when the question names a subject. This was the
             # source of cross-topic answers such as media policy appearing in
             # an employee-identity question.
-            subject_terms = query_terms - {
-                "policy",
-                "decision",
-                "decided",
-                "owner",
-                "ownership",
-                "dependency",
-                "configuration",
-                "config",
-                "convention",
-            }
             if (
                 not asks_owner
+                and not explains
                 and subject_terms
                 and not any(term in searchable for term in subject_terms)
             ):
@@ -1312,39 +1350,54 @@ class RetrievalService:
             if score >= 2.75:
                 ranked.append((score, memory))
         ranked.sort(key=lambda item: (item[0], item[1].get("confidence", 0)), reverse=True)
-        selected = [memory for _, memory in ranked[:8]]
-        if not selected:
+        matches = [memory for _, memory in ranked[: 24 if explains else 8]]
+        if not matches:
             return None
 
         source_ids = list(
             dict.fromkeys(
-                source_id for memory in selected for source_id in memory.get("source_ids", [])
+                source_id for memory in matches for source_id in memory.get("source_ids", [])
             )
         )
         source_rows = (
             rows(
-                f"SELECT * FROM knowledge_items WHERE project_id=? AND source_id IN ({','.join('?' for _ in source_ids)})",
+                f"SELECT * FROM knowledge_items WHERE project_id=? AND source_id IN ({','.join('?' for _ in source_ids)}) "
+                "ORDER BY created_at,id",
                 (project_id, *source_ids),
             )
             if source_ids
             else []
         )
         sources = {item["source_id"]: item for item in source_rows}
+        if explains:
+            sources = {
+                source_id: source
+                for source_id, source in sources.items()
+                if source_matches_explanation(query, explanation_terms, source)
+            }
+        selected = [
+            memory
+            for memory in matches
+            if any(source_id in sources for source_id in memory.get("source_ids", []))
+        ][:8]
+        if not selected:
+            return None
         evidence: list[GraphEvidence] = []
+        used_sources: dict[str, dict[str, Any]] = {}
         for memory in selected:
             for source_id in memory.get("source_ids", []):
                 source = sources.get(source_id)
                 if not source:
                     continue
-                text = source["content"]
+                text = memory["content"]
                 if asks_owner:
                     if source["source_type"] == "repository_metadata":
                         continue
-                    text = memory["content"]
                     if memory["type"] == "decision":
                         text = decision_ownership_excerpt(text, source["content"])
                         if not text:
                             continue
+                used_sources[source["id"]] = source
                 metadata = json.loads(source.get("metadata_json") or "{}")
                 metadata.update(
                     {
@@ -1376,36 +1429,130 @@ class RetrievalService:
                 return None
             return grounded, evidence, selected
 
-        selected_ids = {memory["id"] for memory in selected}
-        relationships = [
-            relation
-            for relation in memory_service.relationships(project_id)
-            if relation["from_memory_id"] in selected_ids
-            or relation["to_memory_id"] in selected_ids
-        ]
-        title_by_source = {
-            source_id: (sources.get(source_id) or {}).get("source_title", source_id)
-            for source_id in source_ids
-        }
-        statements: list[str] = []
-        for memory in selected:
-            titles = list(
-                dict.fromkeys(
-                    title_by_source.get(source_id, source_id)
-                    for source_id in memory.get("source_ids", [])
+        if explains and configured_model(model_provider):
+            evidence.extend(self._memory_source_chunks(project_id, query, used_sources))
+        # The compiler runs before the answer is written, so model inputs and
+        # fallback citations both come from authorized, budgeted evidence.
+        return {}, evidence, selected
+
+    def _memory_source_chunks(
+        self, project_id: str, query: str, sources: dict[str, dict[str, Any]]
+    ) -> list[GraphEvidence]:
+        try:
+            records = self.hcag.graph.activation_chunks_for_items(project_id, list(sources))
+        except ArcadeDBError:
+            return []
+        terms = set(memory_query_terms(query))
+        ranked = sorted(
+            records,
+            key=lambda record: len(terms & memory_tokens(str(record.get("text") or ""))),
+            reverse=True,
+        )
+        evidence = []
+        counts: Counter[str] = Counter()
+        for record in ranked:
+            item_id = str(record.get("item_id") or "")
+            source = sources.get(item_id)
+            if not source or not record.get("id") or not record.get("text") or counts[item_id] >= 2:
+                continue
+            metadata = decode(record).get("metadata") or {}
+            service_names = record.get("service_names") or []
+            if isinstance(service_names, str):
+                service_names = json.loads(service_names)
+            evidence.append(
+                GraphEvidence(
+                    chunk_id=record["id"],
+                    text=record["text"],
+                    source_type=source["source_type"],
+                    source_title=source["source_title"],
+                    source_url=record.get("source_url") or source["source_url"],
+                    service_names=service_names,
+                    metadata={
+                        **metadata,
+                        "item_id": item_id,
+                        "project_id": project_id,
+                        "source_id": source["source_id"],
+                        "primary_lane": "atomic_memory_source",
+                        "retrieval_confidence": 0.9,
+                    },
+                    score=100 - len(evidence),
                 )
             )
-            citation = " ".join(f"[{title}]" for title in titles)
-            statements.append(
-                f"- **{memory['type'].replace('_', ' ').title()}:** {memory['content']} {citation}".strip()
+            counts[item_id] += 1
+            if len(evidence) == 8:
+                break
+        return evidence
+
+    def _answer_from_memories(
+        self,
+        project_id: str,
+        query: str,
+        evidence: list[GraphEvidence],
+        selected: list[dict[str, Any]],
+        memory_service: CompanyMemoryService,
+        route: RouteResult,
+        model_provider: str | None,
+        allowed_team_ids: list[str] | None,
+        on_event: Callable[[str, dict[str, Any]], None] | None,
+    ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        explains = asks_for_memory_explanation(query)
+        compiled = {item.chunk_id: item for item in evidence}
+        generated = None
+        if explains and evidence and configured_model(model_provider):
+            generated = self._synthesize(query, evidence, route, model_provider, on_event)
+            if not generated or not cited_answer_is_valid(query, generated, evidence):
+                generated = None
+                _emit(on_event, "draft_reset", {})
+        if generated:
+            used = set(generated["supporting_chunk_ids"])
+            grounded = generated
+        else:
+            used = compiled.keys()
+            statements = []
+            for memory in selected:
+                item = compiled.get(memory["id"])
+                if not item:
+                    continue
+                kind = memory["type"].replace("_", " ").title()
+                statements.append(f"- **{kind}:** {item.text} [{item.source_title}]")
+            grounded = {
+                "answer": "\n".join(statements)
+                or "I do not have enough company memory to answer this confidently.",
+                "likely_cause": "Not applicable — this is a company memory question.",
+                "safe_actions": [],
+                "approval_required": [],
+                "sufficient": bool(statements),
+                "supporting_chunk_ids": [
+                    memory["id"] for memory in selected if memory["id"] in used
+                ],
+            }
+        selected = [memory for memory in selected if memory["id"] in used]
+        if grounded["sufficient"]:
+            changes = self._memory_changes(
+                project_id, query, selected, memory_service, allowed_team_ids
             )
+            grounded = {**grounded, "answer": grounded["answer"] + changes}
+        return grounded, selected
+
+    @staticmethod
+    def _memory_changes(
+        project_id: str,
+        query: str,
+        selected: list[dict[str, Any]],
+        memory_service: CompanyMemoryService,
+        allowed_team_ids: list[str] | None,
+    ) -> str:
         changes = []
-        if relationships:
-            by_id = {memory["id"]: memory for memory in memories}
-            for relation in relationships:
+        by_id = {memory["id"]: memory for memory in selected}
+        if by_id:
+            for relation in memory_service.relationships(
+                project_id, allowed_team_ids=allowed_team_ids
+            ):
                 newer = by_id.get(relation["from_memory_id"])
+                if not newer:
+                    continue
                 older = memory_service.get(relation["to_memory_id"])
-                if newer and older:
+                if older:
                     changes.append(
                         f"- **{relation['relationship'].title()}:** “{newer['content']}” "
                         f"relates to the older memory “{older['content']}”."
@@ -1420,24 +1567,14 @@ class RetrievalService:
                 re.I,
             )
         )
-        sections = ["\n".join(statements)]
         if changes:
-            sections.append("**What changed**\n" + "\n".join(changes))
-        elif asks_about_change:
-            sections.append(
-                "**What changed**\n- Nothing recorded. No source shows this was "
+            return "\n\n**What changed**\n" + "\n".join(changes)
+        if asks_about_change and selected:
+            return (
+                "\n\n**What changed**\n- Nothing recorded. No source shows this was "
                 "updated or contradicted."
             )
-        answer = "\n\n".join(sections)
-        grounded = {
-            "answer": answer,
-            "likely_cause": "Not applicable — this is a company memory question.",
-            "safe_actions": [],
-            "approval_required": [],
-            "sufficient": bool(evidence),
-            "supporting_chunk_ids": [item.chunk_id for item in evidence],
-        }
-        return grounded, evidence, selected
+        return ""
 
     @staticmethod
     def _answer_evidence(query: str, evidence: list[GraphEvidence]) -> list[GraphEvidence]:
