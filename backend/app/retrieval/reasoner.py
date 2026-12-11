@@ -8,6 +8,7 @@ from typing import Any
 
 from app.graph.base import GraphEvidence
 from app.llm import generate_grounded_json, stream_text
+from app.llm.providers import UNTRUSTED_EVIDENCE_RULE
 from app.retrieval.intents import OWNERSHIP_QUESTION_RE, ownership_scope
 from app.retrieval.universal import universal_evidence_answer
 
@@ -2065,6 +2066,36 @@ def validate_grounded_answer(
     return grounded
 
 
+def asks_for_memory_explanation(query: str) -> bool:
+    """Distinguish explanations from short lookups on the atomic-memory path."""
+    text = re.sub(r"^\s*@(runbook|orgmemory)\b", "", query, flags=re.I).strip().casefold()
+    if re.match(
+        r"(?:how\s+(?:many|much|long|often)|what\s+(?:version|value|number|endpoint|port))\b", text
+    ):
+        return False
+    return bool(
+        re.match(r"(?:how|why|explain|describe|walk me through)\b", text)
+        or re.match(r"what\b[^?]{0,100}\b(?:does|do|did|happens)\b", text)
+    )
+
+
+def cited_answer_is_valid(
+    query: str, answer: dict[str, Any], evidence: list[GraphEvidence]
+) -> bool:
+    """A synthesized memory answer must cite the compiled evidence inline."""
+    text = str(answer.get("answer") or "").strip()
+    used = set(answer.get("supporting_chunk_ids") or [])
+    sources = {item.chunk_id: item.source_title for item in evidence}
+    return bool(
+        text
+        and used
+        and used <= sources.keys()
+        and not _CITATION_RE.search(text)
+        and all(f"[{sources[chunk_id]}]" in text for chunk_id in used)
+        and validate_grounded_answer(query, answer, evidence).get("sufficient")
+    )
+
+
 def llm_answer(
     query: str,
     evidence: list[GraphEvidence],
@@ -2121,7 +2152,9 @@ def llm_answer(
             used = [
                 int(value)
                 for value in result.get("used_sources", [])
-                if str(value).isdigit() and 1 <= int(value) <= len(evidence)
+                if str(value).isdigit()
+                and 1 <= int(value) <= len(evidence)
+                and f"[S{int(value)}]" in result["answer"]
             ]
             result["supporting_chunk_ids"] = [evidence[index - 1].chunk_id for index in used]
             for index in used:
@@ -2178,7 +2211,12 @@ def stream_llm_answer(
         f"Question: {query}\nEvidence:\n{source_text}"
     )
     try:
-        generated = stream_text(prompt, model_provider, on_text=on_text, on_reasoning=on_reasoning)
+        generated = stream_text(
+            UNTRUSTED_EVIDENCE_RULE + prompt,
+            model_provider,
+            on_text=on_text,
+            on_reasoning=on_reasoning,
+        )
     except Exception:
         return None
     if not generated:

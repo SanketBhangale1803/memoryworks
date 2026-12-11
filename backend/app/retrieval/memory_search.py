@@ -86,6 +86,40 @@ def query_terms(text: str) -> list[str]:
     return list(seen)
 
 
+def explanation_subject_terms(query: str) -> set[str]:
+    """Remove words that describe an explanation instead of naming its subject."""
+    return set(query_terms(query)) - tokens(
+        "orgmemory runbook explain describe policy policies check checks run perform apply "
+        "create draft happen work decision current memory source company"
+    )
+
+
+_FILE_REFERENCE = re.compile(
+    r"\b(?:[\w.-]+/)*[\w-][\w.-]*\.(?:py|js|ts|jsx|tsx|go|java|rs|rb|sql|md|json|ya?ml|toml)\b",
+    re.I,
+)
+
+
+def source_matches_explanation(query: str, subject: set[str], source: dict[str, Any]) -> bool:
+    """Check source provenance independently of the memory extracted from it."""
+    identity = " ".join(
+        str(source.get(key) or "") for key in ("source_title", "source_id", "source_url")
+    )
+    filenames = _FILE_REFERENCE.findall(query)
+    if filenames:
+        identities = {name.casefold() for name in _FILE_REFERENCE.findall(identity)}
+        return any(
+            any(
+                candidate == name.casefold() or candidate.endswith("/" + name.casefold())
+                for candidate in identities
+            )
+            for name in filenames
+        )
+    return len(subject & tokens(f"{identity} {source.get('content') or ''}")) >= min(
+        2, len(subject)
+    )
+
+
 def _fields(unit: dict[str, Any]) -> dict[str, set[str]]:
     scope = unit.get("scope") or {}
     return {
