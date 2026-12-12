@@ -2159,7 +2159,7 @@ def llm_answer(
             return None
         result, provider = generated
         if result.get("answer"):
-            result["answer"] = str(result["answer"])
+            result["answer"] = split_citation_groups(str(result["answer"]))
             result["likely_cause"] = str(
                 result.get("likely_cause")
                 or "Not applicable — this is a source-grounded company memory answer."
@@ -2206,6 +2206,19 @@ def llm_answer(
 
 
 _CITATION_RE = re.compile(r"\[S(\d+)\]")
+_CITATION_GROUP_RE = re.compile(r"\[(S\d+(?:\s*[,;]\s*S?\d+)+)\]")
+
+
+def split_citation_groups(text: str) -> str:
+    """Write "[S2, S3]" as "[S2][S3]" so each mark resolves to its source.
+
+    Models group citations despite the instruction, and a grouped mark matched
+    nothing, so readers saw a raw "[S2, S3, S1]" instead of source names.
+    """
+    return _CITATION_GROUP_RE.sub(
+        lambda match: "".join(f"[S{number}]" for number in re.findall(r"\d+", match.group(1))),
+        text,
+    )
 
 
 def _has_words(text: str) -> bool:
@@ -2262,7 +2275,7 @@ def stream_llm_answer(
     if not generated:
         return None
     text, provider = generated
-    text = text.strip()
+    text = split_citation_groups(text.strip())
     if not _has_words(_CITATION_RE.sub("", text)):
         return None
     used = list(

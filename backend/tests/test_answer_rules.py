@@ -78,3 +78,37 @@ def test_a_reply_without_words_is_no_answer(monkeypatch):
     monkeypatch.setattr(reasoner, "generate_grounded_json", generate)
 
     assert reasoner.llm_answer("Who supports Caroline?", EVIDENCE) is None
+
+
+TWO_SOURCES = [
+    *EVIDENCE,
+    GraphEvidence(
+        chunk_id="chunk_2",
+        text="Session 4, 9 June 2023. Melanie: Bailey joined us last week.",
+        source_type="conversation",
+        source_title="Session 4",
+        source_url="",
+    ),
+]
+
+
+def test_grouped_citations_resolve_to_each_source(monkeypatch):
+    def generate(prompt, provider):
+        return {"answer": "Two events [S2, S1].", "used_sources": []}, SimpleNamespace(id="test")
+
+    monkeypatch.setattr(reasoner, "generate_grounded_json", generate)
+    result = reasoner.llm_answer("What happened?", TWO_SOURCES)
+
+    assert result["answer"] == "Two events [Session 4][Caroline and Melanie]."
+    assert result["supporting_chunk_ids"] == ["chunk_2", "chunk_1"]
+
+
+def test_grouped_citations_resolve_in_streamed_answers(monkeypatch):
+    def stream(prompt, provider, *, on_text, on_reasoning=None):
+        return "Two events [S1; S2].", SimpleNamespace(id="test")
+
+    monkeypatch.setattr(reasoner, "stream_text", stream)
+    result = reasoner.stream_llm_answer("What happened?", TWO_SOURCES, on_text=lambda _: None)
+
+    assert result["answer"] == "Two events [Caroline and Melanie][Session 4]."
+    assert not reasoner._CITATION_RE.search(result["answer"])
