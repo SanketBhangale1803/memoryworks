@@ -142,3 +142,39 @@ def test_semantic_change_question_uses_belief_history_instead_of_commit_metadata
     assert response["invalidations"]
     assert response["semantic_change"]["event_id"] == event["id"]
     assert response["evidence"][0]["source_url"].endswith("/commit/b8435222")
+
+
+def _memory(content: str, source_id: str) -> dict:
+    return {
+        "id": f"mem-{abs(hash(content))}",
+        "type": "fact",
+        "subject": "",
+        "content": content,
+        "confidence": 0.9,
+        "source_ids": [source_id],
+        "scope": {},
+    }
+
+
+def test_one_shared_name_does_not_make_a_memory_the_answer(graph):
+    hcag = HCAGAdapter(graph)
+    ingestion = IngestionService(graph, hcag, AuditService())
+    project_id = ingestion.create_project("Chats")
+    ingestion.ingest_item(
+        project_id,
+        "doc",
+        "Book club",
+        "Gina: That is really great Jon!\nJon: I am currently reading The Lean Startup.",
+        source_id="upload:book-club",
+    )
+    service = RetrievalService(hcag)
+    question = "What book is Jon currently reading?"
+
+    noise = _memory("That is really great Jon!", "upload:book-club")
+    assert service._ground_from_memories(project_id, question, [noise]) is None
+
+    reading = _memory("Jon is currently reading the book The Lean Startup.", "upload:book-club")
+    grounded = service._ground_from_memories(project_id, question, [noise, reading])
+    assert grounded is not None
+    texts = [item.text for item in grounded[1]]
+    assert texts == ["Jon is currently reading the book The Lean Startup."]

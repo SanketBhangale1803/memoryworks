@@ -49,6 +49,7 @@ from .deliberation import deliberate
 from .handoff import build_handoff
 from .hypotheses import extract_hypotheses
 from .inventory import inventory_reply, is_inventory_question
+from .memory_search import STOPWORDS as MEMORY_STOPWORDS
 from .memory_search import explanation_subject_terms, source_matches_explanation
 from .memory_search import query_terms as memory_query_terms
 from .memory_search import tokens as memory_tokens
@@ -1294,6 +1295,13 @@ class RetrievalService:
             "config",
             "convention",
         }
+        # The words that say what the question is about. "currently" and
+        # "decided" phrase a question; they do not name its subject.
+        content_terms_needed = {
+            term
+            for term in subject_terms
+            if term not in MEMORY_STOPWORDS and term not in {"currently", "decide", "decides"}
+        }
         type_markers = {
             "policy": ("policy", "must", "allowed", "prohibited"),
             "decision": ("decision", "decided", "chose", "changed"),
@@ -1346,6 +1354,18 @@ class RetrievalService:
                 and not any(term in searchable for term in subject_terms)
             ):
                 continue
+            if not asks_owner and not explains and len(content_terms_needed) > 1:
+                # One shared word is not a match. "What book is Jon currently
+                # reading?" listed "That is really great Jon!" as its answer
+                # because the name alone passed. Half the subject must appear.
+                present = memory_tokens(searchable)
+                covered = sum(
+                    1
+                    for term in content_terms_needed
+                    if term in searchable or memory_tokens(term) & present
+                )
+                if covered * 2 < len(content_terms_needed):
+                    continue
             score = overlap * 2 + type_bonus + float(memory.get("confidence") or 0)
             if score >= 2.75:
                 ranked.append((score, memory))
