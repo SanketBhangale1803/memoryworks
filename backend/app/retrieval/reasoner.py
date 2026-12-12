@@ -2096,6 +2096,29 @@ def cited_answer_is_valid(
     )
 
 
+# How every synthesized answer reads its evidence. These hold for any memory:
+# a Slack thread, a meeting transcript, or a design doc. Relative time is
+# resolved against the source's own date ("yesterday" in a message written on
+# 8 May is 7 May), statements stay with the person who made them, and a
+# question built on a false premise is corrected rather than answered.
+ANSWER_RULES = (
+    "Put the direct answer to the question in the first sentence, then add only the "
+    "supporting detail that matters. "
+    "When the question asks when, answer with the date or period itself; if a source is "
+    "dated and uses relative time such as 'yesterday', 'last week' or 'next month', "
+    "convert it to the date or period it refers to from that source's date. "
+    "Attribute every statement and event to the person who actually said or did it. "
+    "If the question assumes something the evidence contradicts, such as the wrong "
+    "person or an event that did not happen, say what the evidence shows instead of "
+    "answering as if the premise were true. "
+    "When the question asks for several items, list every one the evidence supports, "
+    "gathered across all sources. "
+    "When the question asks for a judgement (would, could, likely, probably), give the "
+    "best-supported judgement, say it is an inference, and cite the evidence behind it. "
+    "Never invent facts the evidence does not support. "
+)
+
+
 def llm_answer(
     query: str,
     evidence: list[GraphEvidence],
@@ -2123,7 +2146,8 @@ def llm_answer(
         prompt = (
             "You are MemoryWorks's source-grounded synthesis engine. Answer any kind of question "
             "using only the supplied company evidence. Cite every factual claim with [S<number>]. "
-            "Do not infer missing facts and do not turn examples into current policy. Return JSON "
+            + ANSWER_RULES
+            + "Do not turn examples into current policy. Return JSON "
             "with answer (string), likely_cause (string), safe_actions (array of strings), "
             "approval_required (array of strings), and used_sources (an array of source numbers). "
             "Use empty arrays when there are no actions. If evidence is inadequate, use exactly "
@@ -2201,8 +2225,9 @@ def stream_llm_answer(
     prompt = (
         "You are MemoryWorks's source-grounded synthesis engine. Answer the question "
         "using only the supplied company evidence, in concise Markdown. Cite every "
-        "factual claim inline with [S<number>]. Do not infer missing facts and do not "
-        "turn examples into current policy. When the question asks whether something "
+        "factual claim inline with [S<number>]. "
+        + ANSWER_RULES
+        + "Do not turn examples into current policy. When the question asks whether something "
         "exists and the evidence shows no sign of it, that is an answer: say plainly that "
         "nothing in the searched sources shows it, and cite what they do show instead. "
         "Only when the evidence cannot address the question at all, begin with exactly "
