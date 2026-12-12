@@ -60,6 +60,23 @@ def test_repeated_entity_survives_pivot_cap_across_dates_in_one_upload():
     assert scores["chunk-first"] > scores["chunk-next"] > 0
 
 
+def test_recommendations_find_personal_experience_without_keyword_overlap():
+    records = [
+        chunk("first", "Jo", "I love playing the violin."),
+        chunk("other", "Sam", "I prefer playing the cello."),
+        chunk("last", "Jo", "I usually travel by bus."),
+    ]
+    scores, keys = dialogue_links(records, "Would Jo enjoy a guitar?")
+    assert scores["chunk-first"] > scores["chunk-other"]
+    assert scores["chunk-first"] > scores["chunk-last"]
+    assert "speaker:jo:instrument" in keys
+    scores, keys = dialogue_links(records, "What might Jo enjoy?")
+    assert set(scores) == {"chunk-first", "chunk-last"}
+    assert not keys
+    assert dialogue_links(records, "Does Jo own a guitar?") == ({}, [])
+    assert dialogue_links(records, "What might Jo and Sam enjoy?") == ({}, [])
+
+
 def test_entity_expansion_is_one_bounded_hop_and_does_not_mutate_cached_turns(monkeypatch):
     seed = chunk("first", "Alex", "My mentor grew up in Bergen.")
     linked = chunk("next", "Jess", "We left Bergen for Madrid.")
