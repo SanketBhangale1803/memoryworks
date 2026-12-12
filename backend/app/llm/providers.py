@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 import socket
 import threading
@@ -15,6 +16,12 @@ import httpx
 from app.core.config import settings
 
 from .limits import LLMUnavailable, cancel_event, current_budget, llm_slot, raise_if_cancelled
+
+logger = logging.getLogger(__name__)
+
+# Statuses a provider returns for a passing problem; the same call can succeed
+# a moment later.
+_RETRYABLE_STATUS = frozenset({408, 409, 425, 429, 500, 502, 503, 504})
 
 
 @dataclass(frozen=True)
@@ -154,15 +161,67 @@ def generate_grounded_json(
     if not provider:
         return None
     prompt = UNTRUSTED_EVIDENCE_RULE + prompt
-    with llm_slot() as seconds:
-        if provider.family == "anthropic":
-            payload = _anthropic(provider, prompt, seconds)
-        elif provider.family == "gemini":
-            payload = _gemini(provider, prompt, seconds)
-        else:
-            payload = _openai_compatible(provider, prompt, seconds)
+    payload = _call_with_one_retry(provider, prompt)
     parsed = _parse_json(payload)
-    return (parsed, provider) if parsed else None
+    if not parsed:
+        logger.warning(
+            "Model reply was not JSON: provider=%s model=%s chars=%d",
+            provider.id,
+            provider.model,
+            len(payload),
+        )
+        return None
+    return parsed, provider
+
+
+def _call_with_one_retry(provider: ModelProvider, prompt: str) -> str:
+    """One model call, tried a second time when the failure looks passing.
+
+    Every caller turns a failed call into "no model answer" and shows the raw
+    evidence instead, so a failure that is not logged here is invisible: on
+    2026-12-12 a LoCoMo run lost 180 of one conversation's 204 answers that
+    way and nothing said why. Only the provider, status and error type are
+    logged, never the prompt, which quotes the user's sources.
+    """
+    for attempt in (1, 2):
+        try:
+            with llm_slot() as seconds:
+                if provider.family == "anthropic":
+                    return _anthropic(provider, prompt, seconds)
+                if provider.family == "gemini":
+                    return _gemini(provider, prompt, seconds)
+                return _openai_compatible(provider, prompt, seconds)
+        except (httpx.HTTPStatusError, httpx.TransportError) as exc:
+            status = exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else None
+            retry = attempt == 1 and (status is None or status in _RETRYABLE_STATUS)
+            logger.warning(
+                "Model call failed: provider=%s model=%s status=%s error=%s%s",
+                provider.id,
+                provider.model,
+                status,
+                type(exc).__name__,
+                " (retrying once)" if retry else "",
+            )
+            if not retry:
+                raise
+        except LLMUnavailable as exc:
+            logger.warning(
+                "Model call refused: provider=%s model=%s reason=%s",
+                provider.id,
+                provider.model,
+                exc,
+            )
+            raise
+        except (KeyError, IndexError, TypeError, ValueError) as exc:
+            # A 200 whose body is not the shape the provider documents.
+            logger.warning(
+                "Model reply malformed: provider=%s model=%s error=%s",
+                provider.id,
+                provider.model,
+                type(exc).__name__,
+            )
+            raise
+    raise AssertionError("unreachable")
 
 
 @contextmanager
