@@ -60,6 +60,43 @@ def test_repeated_entity_survives_pivot_cap_across_dates_in_one_upload():
     assert scores["chunk-first"] > scores["chunk-next"] > 0
 
 
+def test_list_keeps_firsthand_examples_across_sessions_ahead_of_questions(graph, monkeypatch):
+    monkeypatch.setattr(settings, "hcag_activation", "on")
+    adapter = HCAGAdapter(graph)
+    service = IngestionService(graph, adapter)
+    project = service.create_project("Rehearsal notes")
+    turns = [
+        *(f"Ari: Did I tell you about the instruments in room {n}?" for n in range(6)),
+        "Ari: My clarinet needs a repair.",
+        "Ari: I play the violin.",
+        "Lee: I play the flute.",
+    ]
+    for index, turn in enumerate(turns, 1):
+        date = f"2025-03-{index:02d}"
+        service.ingest_item(
+            project,
+            "document",
+            date,
+            f"{date}\n{turn}",
+            metadata={"transcript": {"date_time": date, "dia_ids": [str(index)]}},
+        )
+    hits = adapter.retrieve_context(project, "Which instruments has Ari played?")
+    assert {"7", "8"} <= {hit.metadata["dia_ids"][0] for hit in hits[:5]}
+
+
+def test_list_does_not_follow_a_greeting_into_every_session():
+    records = [
+        chunk("one", "Ari", "Lee, I play the violin. How about you?"),
+        chunk("two", "Lee", "I moved downtown."),
+        chunk("three", "Ari", "Do you play the flute?"),
+        chunk("four", "Ari", "Many people visit the park."),
+    ]
+    scores, keys = dialogue_links(records, "How many instruments does Ari play?")
+    assert set(scores) == {"chunk-one"}
+    assert "lee" not in keys
+    assert "speaker:ari:instrument" in keys
+
+
 def test_recommendations_find_personal_experience_without_keyword_overlap():
     records = [
         chunk("first", "Jo", "I love playing the violin."),
@@ -75,6 +112,29 @@ def test_recommendations_find_personal_experience_without_keyword_overlap():
     assert not keys
     assert dialogue_links(records, "Does Jo own a guitar?") == ({}, [])
     assert dialogue_links(records, "What might Jo and Sam enjoy?") == ({}, [])
+
+
+def test_inference_uses_known_attributes_and_avoids_sentence_starters_as_links():
+    records = [
+        chunk("concert", "Jo", "Recently I joined a choir in Bergen."),
+        chunk("trip", "Kai", "We toured Bergen."),
+        chunk("noise", "Kai", "Recently I ordered some lamps."),
+    ]
+    scores, keys = dialogue_links(records, "Would Jo consider a musical activity?")
+    assert "speaker:jo:music" in keys and "bergen" in keys
+    assert "recently" not in keys
+    assert scores["chunk-concert"] > scores["chunk-trip"] > 0
+    assert "chunk-noise" not in scores
+    # A factual query still requires the named instance.
+    assert dialogue_links(records, "Did Jo direct a musical?") == ({}, [])
+
+
+def test_inference_restores_a_silent_e_without_indexing_the_derived_word():
+    record = chunk("lesson", "Ari", "I play the flute.")
+    scores, keys = dialogue_links([record], "Would Ari want to be a flutist?")
+    assert set(scores) == {"chunk-lesson"}
+    assert "speaker:ari:instrument" in keys
+    assert "flutist" not in record["text"]
 
 
 def test_only_matching_dated_turn_gets_a_temporal_boost():
