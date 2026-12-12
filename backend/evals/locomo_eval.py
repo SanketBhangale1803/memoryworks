@@ -3,6 +3,9 @@
 Install the optional nltk package, download snap-research/locomo's
 data/locomo10.json outside the checkout, then run from backend:
 python evals/locomo_eval.py /tmp/locomo10.json --out /tmp/results.json
+
+For a cached FastEmbed model, set ORGMEMORY_EMBEDDING_CACHE_DIR and pass
+--embeddings BAAI/bge-small-en-v1.5. The reranker and LLM stay disabled.
 """
 
 from __future__ import annotations
@@ -130,7 +133,22 @@ def diagnose_misses(row, turns, active_sessions, ranks):
     return misses
 
 
-def evaluate(sample: dict, k: int) -> list[dict]:
+def configure_embeddings(name: str):
+    from app.core.config import settings
+    from app.retrieval.semantic import get_reranker, get_semantic_provider
+
+    settings.runbook_embedding_provider = "deterministic" if name == "hash" else "fastembed"
+    if name != "hash":
+        settings.runbook_embedding_model = name
+    get_reranker.cache_clear()
+    get_semantic_provider.cache_clear()
+    provider = get_semantic_provider()
+    if name != "hash" and not provider.semantic:
+        raise RuntimeError(f"Local FastEmbed model {name} unavailable. Refusing hash fallback.")
+    return provider
+
+
+def evaluate(sample: dict, k: int, embeddings: str = "hash") -> list[dict]:
     from app.core.config import settings
     from app.graph import activation
     from app.graph.memory_graph import InMemoryGraphStore, set_graph_store
@@ -141,6 +159,7 @@ def evaluate(sample: dict, k: int) -> list[dict]:
 
     with tempfile.TemporaryDirectory(prefix="conversation-eval-") as folder:
         _hermetic(Path(folder))
+        provider = configure_embeddings(embeddings)
         settings.hcag_activation = "on"
         graph = InMemoryGraphStore()
         set_graph_store(graph)
@@ -156,10 +175,12 @@ def evaluate(sample: dict, k: int) -> list[dict]:
         }
         passages = {}
         sessions = {}
+        items = {}
         indexed_tokens = 0
         for chunk in graph.vertices["KnowledgeChunk"].values():
             meta = json.loads(chunk["metadata_json"])
             sessions[chunk["id"]] = meta["source_id"]
+            items[meta["source_id"]] = chunk["item_id"]
             indexed_tokens += meta["token_count"]
             # Legacy document chunks have line ranges but no turn metadata.
             ids = line_ids[meta["source_id"]][meta["line_start"] - 1 : meta["line_end"]]
@@ -214,6 +235,24 @@ def evaluate(sample: dict, k: int) -> list[dict]:
                         ranks.setdefault(dia, rank)
                 active_sessions = {sessions[c] for c in activated if c in sessions}
                 rows[-1]["misses"] = diagnose_misses(rows[-1], turns, active_sessions, ranks)
+                if provider.semantic and rows[-1]["misses"]:
+                    # Counterfactual after timing and scoring, never fed back into ask.
+                    vector = provider.embed_query(qa["question"])
+                    sources = graph.activate_sources(
+                        project, vector, [], windows=[], limit=activation.SOURCE_LIMIT
+                    )
+                    dense = graph.nearest_chunks(project, vector, limit=activation.RECALL_LIMIT)
+                    for miss in rows[-1]["misses"]:
+                        dia = miss["dia_id"]
+                        if dia in turns:
+                            item = items.get(turns[dia][0])
+                            miss["vector_source_rank"] = next(
+                                (i for i, (sid, _) in enumerate(sources, 1) if sid == item), None
+                            )
+                            miss["vector_chunk_rank"] = next(
+                                (i for i, c in enumerate(dense, 1) if dia in passages[c["id"]]),
+                                None,
+                            )
         print(sample["sample_id"], summary(rows), flush=True)
         return rows
 
@@ -259,6 +298,9 @@ def main() -> None:
     parser.add_argument("--limit", type=int, help="Maximum total questions")
     parser.add_argument("--k", type=int, default=5)
     parser.add_argument("--workers", type=int, default=2)
+    parser.add_argument(
+        "--embeddings", default="hash", help="hash or a cached FastEmbed model name"
+    )
     parser.add_argument("--out", type=Path)
     args = parser.parse_args()
     if any(v is not None and v < 1 for v in (args.conversations, args.limit, args.k, args.workers)):
@@ -273,8 +315,11 @@ def main() -> None:
     if not samples:
         parser.error("no questions selected")
     with ProcessPoolExecutor(max_workers=args.workers) as pool:
-        rows = [r for batch in pool.map(evaluate, samples, [args.k] * len(samples)) for r in batch]
-    report = {"k": args.k, **summary(rows)}
+        batches = pool.map(
+            evaluate, samples, [args.k] * len(samples), [args.embeddings] * len(samples)
+        )
+        rows = [r for batch in batches for r in batch]
+    report = {"k": args.k, "embeddings": args.embeddings, **summary(rows)}
     print(json.dumps(report))
     if args.out:
         args.out.write_text(json.dumps({**report, "rows": rows}, indent=2))

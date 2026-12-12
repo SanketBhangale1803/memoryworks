@@ -1,7 +1,23 @@
 import pytest
 
 pytest.importorskip("nltk")
-from evals.locomo_eval import diagnose_misses, score, summary  # noqa: E402
+from evals.locomo_eval import configure_embeddings, diagnose_misses, score, summary  # noqa: E402
+
+
+def test_local_embeddings_fail_closed_and_hash_is_still_available(monkeypatch):
+    from app.core.config import settings
+    from app.retrieval import semantic
+
+    monkeypatch.setattr(settings, "runbook_embedding_provider", "deterministic")
+    monkeypatch.setattr(settings, "runbook_embedding_model", "unused")
+    monkeypatch.setattr(semantic, "FastEmbedProvider", semantic.DeterministicProvider)
+    try:
+        assert not configure_embeddings("hash").semantic
+        with pytest.raises(RuntimeError, match="Refusing hash fallback"):
+            configure_embeddings("unavailable")
+        assert settings.runbook_embedding_model == "unavailable"
+    finally:
+        semantic.get_semantic_provider.cache_clear()
 
 
 def test_official_scoring_rules():
