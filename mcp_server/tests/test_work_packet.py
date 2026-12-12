@@ -21,20 +21,48 @@ PACKET = {
     "context": {"evidence": [{"source_title": "Release plan", "source_url": "https://test/plan"}]},
 }
 
+CREATED_WORK = {
+    "id": "work_new",
+    "objective": "Prepare the release readiness brief from GitHub and remembered decisions.",
+    "status": "assigned",
+    "steps": [
+        {
+            "id": "step_1",
+            "title": "Collect the release checklist",
+            "output": {"sources": ["source"] * 500},
+        },
+        {
+            "id": "step_2",
+            "title": "Draft the brief",
+            "output": {"artifact": {"revisions": [{"content": "# Brief\n\nRelease is ready.\n"}]}},
+        },
+    ],
+    "context": {"evidence": [{"exact_chunk": "x" * 90_000}], "retrieval_trace": {}},
+    "agent_packet": {"constraints": ["Use only authorized context."] * 100},
+}
 
-def _call(monkeypatch, arguments):
+
+def _call(
+    monkeypatch,
+    arguments,
+    *,
+    tool="orgmemory_get_work",
+    scopes=("read",),
+    payload=None,
+):
     monkeypatch.setattr(
-        server, "get_access_token", lambda: SimpleNamespace(token="t", scopes=["read"])
+        server, "get_access_token", lambda: SimpleNamespace(token="t", scopes=list(scopes))
     )
     seen = {}
+    response = PACKET if payload is None else payload
 
     def request(method, url, **kwargs):
         seen["method"] = method
         seen["url"] = url
-        return httpx.Response(200, json=PACKET, request=httpx.Request(method, url))
+        return httpx.Response(200, json=response, request=httpx.Request(method, url))
 
     monkeypatch.setattr(server.httpx, "request", request)
-    result = asyncio.run(server.mcp.call_tool("orgmemory_get_work", arguments))
+    result = asyncio.run(server.mcp.call_tool(tool, arguments))
     content = result[0] if isinstance(result, tuple) else result
     return content, seen
 
@@ -64,3 +92,50 @@ def test_get_work_rejects_an_unknown_detail_without_calling_the_api(monkeypatch)
 
     with pytest.raises(ValueError, match="detail"):
         server.orgmemory_get_work("work_1", detail="raw")
+
+
+def test_create_work_returns_only_the_id_objective_titles_and_brief(monkeypatch):
+    content, seen = _call(
+        monkeypatch,
+        {"project_id": "prj_x", "objective": "Prepare the release brief", "worker": "DeepSeek"},
+        tool="orgmemory_create_work",
+        scopes=("write",),
+        payload=CREATED_WORK,
+    )
+
+    assert seen["method"] == "POST"
+    assert json.loads(content[0].text) == {
+        "id": "work_new",
+        "objective": CREATED_WORK["objective"],
+        "steps": ["Collect the release checklist", "Draft the brief"],
+        "brief": "# Brief\n\nRelease is ready.",
+    }
+    assert len(content[0].text.encode("utf-8")) < 16 * 1024
+
+
+def test_create_work_shrinks_an_oversized_result_but_keeps_every_step_title(monkeypatch):
+    oversized = {
+        **CREATED_WORK,
+        "objective": "Objective. " * 3_000,
+        "steps": [
+            CREATED_WORK["steps"][0],
+            {
+                "id": "step_2",
+                "title": "Draft the brief",
+                "output": {"artifact": {"revisions": [{"content": "brief. " * 10_000}]}},
+            },
+        ],
+    }
+    content, _seen = _call(
+        monkeypatch,
+        {"project_id": "prj_x", "objective": "Prepare the release brief"},
+        tool="orgmemory_create_work",
+        scopes=("write",),
+        payload=oversized,
+    )
+    body = json.loads(content[0].text)
+
+    assert body["steps"] == ["Collect the release checklist", "Draft the brief"]
+    assert body["objective"].endswith("…")
+    assert body["brief"].endswith("…")
+    assert len(content[0].text.encode("utf-8")) < 16 * 1024

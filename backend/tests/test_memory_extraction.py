@@ -450,3 +450,89 @@ def test_python_docstring_subjects_keep_the_existing_symbol_format():
         "admission.py:refresh_index",
         "admission.py:reconcile_versions",
     ]
+
+
+PASTED_CODE = """\
+async def fetch(client):
+    response = await client.get("/api/requisition", timeout=10_000)
+    logger.error("checkout failed during retry")
+    print(response.json())
+    failed = client.post(url, timeout=10_000)
+    if response.errors:
+        raise RuntimeError("requisition failed")
+"""
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "await client.get('/api/requisition', timeout=10_000)",
+        "def handler(event):",
+        "import requests",
+        "print(response.json())",
+        "foo(timeout=10_000)",
+        'logger.error("checkout failed during retry")',
+        "failed = client.post(url, timeout=10_000)",
+        "if response.errors:",
+    ],
+)
+def test_pasted_code_lines_never_become_incidents(line):
+    candidates = extract_atomic_memories("SAP Google Doc", line, "doc", {})
+
+    assert candidates == []
+
+
+def test_pasted_code_blocks_produce_no_memories():
+    assert extract_atomic_memories("SAP Google Doc", PASTED_CODE, "doc", {}) == []
+
+
+def test_code_filter_keeps_a_real_incident_sentence():
+    candidates = extract_atomic_memories(
+        "SAP Google Doc",
+        "The deploy failed because the database migration rolled back.",
+        "doc",
+        {},
+    )
+
+    assert [kind for kind, _, _, _ in candidates] == ["incident"]
+
+
+def test_reextracting_pasted_code_retires_legacy_incident_memories(graph):
+    ingestion = IngestionService(graph, HCAGAdapter(graph), AuditService())
+    memory = CompanyMemoryService(graph)
+    project_id = ingestion.create_project("SAP Google Doc")
+    source_id = "drive:sap-google-doc"
+    noise_lines = [f"logger.error('retry {index} failed', timeout=10_000)" for index in range(20)]
+    legacy = [
+        memory.create(
+            project_id,
+            "incident",
+            f"retry {index}",
+            line,
+            [source_id],
+            0.86,
+            {"company": "", "project": project_id, "repo": "", "service": "", "person": ""},
+        )
+        for index, line in enumerate(noise_lines)
+    ]
+
+    result = ingestion.ingest_item(
+        project_id, "doc", "SAP Google Doc", "\n".join(noise_lines), source_id=source_id
+    )
+
+    assert result["memory_units_created"] == 0
+    assert all(memory.get(unit["id"])["is_latest"] == 0 for unit in legacy)
+    assert not [unit for unit in memory.list(project_id, latest=True) if unit["type"] == "incident"]
+
+
+@pytest.mark.parametrize(
+    "sentence",
+    [
+        "Decision: set `HCAG_ACTIVATION=on` in production because full loads OOM.",
+        "Always call `refresh_index()` after bulk imports.",
+        "The requester(s) must attach a vendor quote before approval.",
+        "All deploys must be approved; see https://wiki.example.com/page?id=deploy first.",
+    ],
+)
+def test_code_filter_keeps_prose_with_inline_code_urls_and_plurals(sentence):
+    assert extract_atomic_memories("Engineering handbook", sentence, "doc", {})

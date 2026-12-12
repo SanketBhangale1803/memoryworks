@@ -518,6 +518,61 @@ def _compact_worker_activity(result: dict[str, Any]) -> dict[str, Any]:
     return compact
 
 
+COMPACT_CREATED_WORK_BYTES = 16 * 1024
+# Objective and brief shrink before a step title is ever dropped.
+_CREATED_WORK_TEXT_STEPS = (4_000, 2_000, 1_000, 500, 200, 0)
+
+
+def _compact_created_work(result: dict[str, Any]) -> dict[str, Any]:
+    """Start a work item without the 91-103 KB retrieval packet.
+
+    The id, objective, step titles, and brief are what a worker needs to begin;
+    the full context and step outputs stay available from ``orgmemory_get_work``.
+    """
+
+    def clip(text: Any, limit: int) -> str:
+        value = " ".join(str(text or "").split())
+        if limit <= 0:
+            return ""
+        if len(value) <= limit:
+            return value
+        return value[: limit - 1].rstrip() + "…"
+
+    def size(value: Any) -> int:
+        return len(json.dumps(value, indent=2, ensure_ascii=False, default=str).encode("utf-8"))
+
+    brief = ""
+    steps: list[str] = []
+    for step in result.get("steps") or []:
+        if not isinstance(step, dict):
+            continue
+        title = " ".join(str(step.get("title") or "").split())
+        if title:
+            steps.append(title)
+        output = step.get("output")
+        if not isinstance(output, dict):
+            continue
+        artifact = output.get("artifact")
+        if not isinstance(artifact, dict):
+            continue
+        for revision in artifact.get("revisions") or []:
+            if isinstance(revision, dict) and revision.get("content"):
+                brief = str(revision["content"])
+    objective = " ".join(str(result.get("objective") or "").split())
+    compact = {
+        "id": result.get("id", ""),
+        "objective": objective,
+        "steps": steps,
+        "brief": brief.strip(),
+    }
+    for limit in _CREATED_WORK_TEXT_STEPS:
+        if size(compact) <= COMPACT_CREATED_WORK_BYTES:
+            return compact
+        compact["objective"] = clip(objective, limit)
+        compact["brief"] = clip(brief, limit)
+    return compact
+
+
 @mcp.tool(annotations=READ_ONLY, meta={"orgmemory/toolKind": "read"})
 def orgmemory_ask(project_id: str, query: str, detail: str = "compact") -> dict:
     """Ask with current company memory; compact by default, ``detail="full"`` for everything.
@@ -610,13 +665,18 @@ def orgmemory_list_skills(project_id: str, status: str = "current") -> dict:
 
 @mcp.tool(annotations=APPEND_ONLY, meta={"orgmemory/toolKind": "write"})
 def orgmemory_create_work(project_id: str, objective: str, worker: str = "") -> dict:
-    """Create a source-backed work package. Supply a worker to track execution and review."""
-    return call(
+    """Create a source-backed work package. Supply a worker to track execution and review.
+
+    Returns the work id, objective, step titles, and brief. Use
+    ``orgmemory_get_work`` when the full context and step outputs are needed.
+    """
+    result = call(
         "POST",
         "/api/work",
         {"project_id": project_id, "objective": objective, "worker": worker},
         required_scope="write",
     )
+    return _compact_created_work(result)
 
 
 @mcp.tool(annotations=READ_ONLY, meta={"orgmemory/toolKind": "read"})

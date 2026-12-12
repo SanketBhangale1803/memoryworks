@@ -685,7 +685,8 @@ def _looks_like_code(text: str) -> bool:
     lowered = text.casefold()
     if re.match(
         r"^(?:if|elif|else|for|while|return|raise|def|class|const|let|var|function|"
-        r"import|from|export|set[A-Z_]|[.#][\w-]+\s*\{)",
+        r"import|from|export|set[A-Z_]|await|async|print\s*\(|yield|lambda|"
+        r"[.#][\w-]+\s*\{)",
         text,
     ):
         return True
@@ -694,6 +695,19 @@ def _looks_like_code(text: str) -> bool:
     if text.count("{") != text.count("}") or text.count("(") != text.count(")"):
         return True
     if re.match(r"^[\w-]+\s*:\s*[^:]+;?$", text):
+        return True
+    # A call with arguments in the middle of prose is pasted code, not a rule:
+    # "logger.error(...)", "client.get(url)", "foo(timeout=10_000)". The name
+    # must touch its opening bracket so ordinary prose like "service (beta)"
+    # is not mistaken for a call. Backticked code ("call `refresh_index()`"),
+    # URLs ("?id=deploy") and plurals ("requester(s)") are prose conventions,
+    # so they are removed before these two checks.
+    bare = re.sub(r"`[^`]*`|https?://\S+", " ", text)
+    if re.search(r"\b[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*\((?!e?s\))[^()]*\)", bare):
+        return True
+    # Assignments and keyword arguments ("failed = ...", "timeout=10_000")
+    # turn code identifiers such as "failed" into phantom incidents.
+    if re.search(r"(?<![=!<>])=(?!=)", bare):
         return True
     if lowered.startswith(("http ", "write_json(", "seterror(", "valueerror(")):
         return True
