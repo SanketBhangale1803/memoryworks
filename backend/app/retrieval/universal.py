@@ -6,6 +6,8 @@ from typing import Any
 
 from app.graph.base import GraphEvidence
 
+from .dialogue import TEMPORAL_RE, WHEN_QUESTION_RE, speaker_turn, speakers, when_said
+
 TOKEN_RE = re.compile(r"[A-Za-z][A-Za-z0-9_.@/{}/:-]{1,}")
 STOP_WORDS = {
     "a",
@@ -20,12 +22,15 @@ STOP_WORDS = {
     "at",
     "be",
     "can",
+    "did",
     "do",
     "does",
     "explain",
     "for",
     "from",
     "give",
+    "had",
+    "has",
     "have",
     "how",
     "i",
@@ -420,6 +425,11 @@ def _candidate_lines(text: str, near: tuple[str, ...] = ()) -> list[tuple[str, s
 
 def _answerable_line(line: str) -> bool:
     value = line.strip()
+    turn = speaker_turn(value)
+    if turn:
+        # "Melanie: I ran a charity race" is a person speaking, not a
+        # "key: value" literal: judge what was said.
+        return _answerable_line(turn[1])
     lowered = value.casefold()
     if any(
         marker in value
@@ -502,8 +512,18 @@ def universal_evidence_answer(query: str, evidence: list[GraphEvidence]) -> dict
     # What the question asks *about* its subject: the other words it used, plus
     # the vocabulary of the concepts those words activated.
     asked_terms = expansion_terms - set(subject)
+    # In a conversation a person's name says who spoke or who was addressed; it
+    # is never what the question asks about. "What books has Melanie read?" is
+    # answered by Melanie talking about books, not by "Thanks, Melanie!".
+    speaker_names: set[str] = set()
+    for item in evidence:
+        for name in speakers(item.text):
+            speaker_names.update({name.casefold(), name.split()[0].casefold()})
+    name_terms = {term for term in query_terms if term in speaker_names}
+    content_terms = query_terms - name_terms
+    when_question = bool(WHEN_QUESTION_RE.match(query))
 
-    ranked: list[tuple[float, str, GraphEvidence]] = []
+    ranked: list[tuple[float, str, GraphEvidence, str]] = []
     for item in evidence:
         title = item.source_title.casefold()
         item_text = item.text.casefold()
@@ -532,18 +552,47 @@ def universal_evidence_answer(query: str, evidence: list[GraphEvidence]) -> dict
             # something about it: "payments setup" is not answered by a line
             # that only mentions payments in passing. The whole source line is
             # checked, because the sentence next to a fix often names the symptom.
+            turn = speaker_turn(source_line) if speaker_names else None
             if (
-                subject
+                not turn
+                and subject
                 and asked_terms
                 and not titled
                 and not any(_matches(term, source_line.casefold()) for term in asked_terms)
             ):
                 continue
             source_quality = min(float(item.score or 0) / 40.0, 2.5)
+            if turn:
+                speaker, said = turn
+                said_text = line.split(":", 1)[1] if speaker_turn(line) else line
+                direct = sum(_matches(term, said_text.casefold()) for term in content_terms)
+                if content_terms and direct == 0:
+                    continue
+                if {speaker.casefold(), speaker.split()[0].casefold()} & name_terms:
+                    direct += 1
+                if when_question and TEMPORAL_RE.search(said):
+                    direct += 0.5
             score = direct * 3.0 + min(expanded, 3) * 0.8 + anchor_hits * 5 + title_hits * 2
             score += source_quality
-            ranked.append((score, line, item))
+            if turn and not speaker_turn(line):
+                # A later sentence of a turn keeps its speaker.
+                line = f"{turn[0]}: {line}"
+            ranked.append((score, line, item, source_line))
     ranked.sort(key=lambda value: value[0], reverse=True)
+    if name_terms and ranked and speaker_turn(ranked[0][3]):
+        # The question is about a person. A turn neither said by them nor
+        # mentioning them is about someone else: "What did Caroline realize
+        # after her charity race?" must not be answered with Melanie's race.
+        about_person = [entry for entry in ranked if _concerns(entry[3], name_terms)]
+        if not about_person:
+            others = sorted({turn[0] for entry in ranked[:3] if (turn := speaker_turn(entry[3]))})
+            asked = " or ".join(sorted(name.title() for name in name_terms))
+            return _insufficient(
+                "I do not have enough company memory to answer this confidently. "
+                f"Nothing in the searched conversations shows this about {asked}"
+                + (f"; the closest turns are {', '.join(others)}'s." if others else ".")
+            )
+        ranked = about_person
     if not ranked or ranked[0][0] < 3.0:
         missing = [
             term
@@ -566,10 +615,16 @@ def universal_evidence_answer(query: str, evidence: list[GraphEvidence]) -> dict
     findings: list[tuple[str, GraphEvidence]] = []
     seen_lines: set[str] = set()
     source_counts: dict[str, int] = {}
-    for _, line, item in ranked:
+    conversation = bool(speaker_names) and speaker_turn(ranked[0][3]) is not None
+    when = when_said(ranked[0][2].text, ranked[0][3]) if when_question and conversation else ""
+    for score, line, item, _source_line in ranked:
         normalized = " ".join(line.casefold().split())
         if normalized in seen_lines or source_counts.get(item.chunk_id, 0) >= 2:
             continue
+        # Turns that score far below the best one are other conversation, not
+        # more of the answer.
+        if conversation and score < ranked[0][0] * 0.5:
+            break
         seen_lines.add(normalized)
         source_counts[item.chunk_id] = source_counts.get(item.chunk_id, 0) + 1
         findings.append((line, item))
@@ -583,6 +638,9 @@ def universal_evidence_answer(query: str, evidence: list[GraphEvidence]) -> dict
             else "**Answer from current company memory**"
         )
     ]
+    if when:
+        # A "when" question is answered with the date; the turn is the evidence.
+        answer_lines = [f"**{when}**"]
     for line, item in findings:
         answer_lines.append(f"- {line} [{item.source_title}]")
     diagnostic = "diagnostic" in plan.facets
@@ -597,6 +655,18 @@ def universal_evidence_answer(query: str, evidence: list[GraphEvidence]) -> dict
         "supporting_chunk_ids": list(dict.fromkeys(item.chunk_id for _, item in findings)),
         "query_plan": plan.trace(),
     }
+
+
+def _concerns(source_line: str, names: set[str]) -> bool:
+    """True when a dialogue turn was said by, or mentions, one of ``names``."""
+    turn = speaker_turn(source_line)
+    if not turn:
+        return True
+    speaker, said = turn
+    if {speaker.casefold(), speaker.split()[0].casefold()} & names:
+        return True
+    lowered = said.casefold()
+    return any(re.search(rf"\b{re.escape(name)}\b", lowered) for name in names)
 
 
 def _insufficient(
