@@ -139,3 +139,9 @@ def test_create_work_shrinks_an_oversized_result_but_keeps_every_step_title(monk
     assert body["objective"].endswith("…")
     assert body["brief"].endswith("…")
     assert len(content[0].text.encode("utf-8")) < 16 * 1024
+
+
+def test_create_work_passes_through_a_response_that_is_not_a_work_packet():
+    receipt = {"job_id": "job_1", "status": "running"}
+
+    assert server._compact_created_work(receipt) == receipt

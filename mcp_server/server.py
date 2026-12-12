@@ -528,7 +528,10 @@ def _compact_created_work(result: dict[str, Any]) -> dict[str, Any]:
 
     The id, objective, step titles, and brief are what a worker needs to begin;
     the full context and step outputs stay available from ``orgmemory_get_work``.
+    Anything that is not a work packet (an error or a job receipt) passes through.
     """
+    if not isinstance(result, dict) or not result.get("id") or "steps" not in result:
+        return result
 
     def clip(text: Any, limit: int) -> str:
         value = " ".join(str(text or "").split())
