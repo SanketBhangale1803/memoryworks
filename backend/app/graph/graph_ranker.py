@@ -548,6 +548,17 @@ def rank_prepared(
     similarity = np.zeros(len(prepared), dtype=np.float32)
     if query_vector and prepared.vectors.shape[1] == len(query_vector):
         similarity = prepared.vectors @ np.asarray(query_vector, dtype=np.float32)
+    # Rewrites can exaggerate lexical matches. Preserve the original dense
+    # ordering on a comparable scale, only for activated dialogue.
+    dialogue_scale = 0.0
+    if (
+        corpus is not None
+        and semantic_provider.semantic
+        and rows
+        and all(prepared.metadata[i].get("dia_ids") for i in rows)
+    ):
+        peak = max(float(prepared.records[i].get("dialogue_score") or 0) for i in rows)
+        dialogue_scale = max(24.0, round(4.0 * peak, 3))
     ranked: list[GraphEvidence] = []
     for i in rows:
         record = prepared.records[i]
@@ -667,6 +678,11 @@ def rank_prepared(
         dense_floor = 0.28 if semantic_provider.semantic else 0.12
         if exact_score <= 0 and dense < dense_floor and compressed_overlap <= 0:
             continue
+        rank = record.get("activation_rank")
+        support = 0.0
+        if dialogue_scale and rank and dense >= dense_floor:
+            support = dialogue_scale * 2 / (rank + 1)
+            compressed_score += support
         score = exact_score + compressed_score + temporal_score
         metadata["matched_terms"] = (
             matched or concept_matches or (["project_overview"] if overview_score else [])
@@ -683,6 +699,9 @@ def rank_prepared(
         }
         if dialogue:
             metadata["score_components"]["dialogue"] = round(4.0 * dialogue, 3)
+        if support:
+            metadata["score_components"]["activation_rank"] = rank
+            metadata["score_components"]["semantic_support"] = round(support, 3)
         lane_scores = {
             "sparse_exact": round(exact_score, 3),
             "compressed_global": round(compressed_score, 3),

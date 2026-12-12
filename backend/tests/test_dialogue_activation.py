@@ -1,11 +1,12 @@
 import json
 
 from app.core.config import settings
-from app.graph import activation
+from app.graph import activation, graph_ranker
 from app.graph.attributes import transcript_keys
 from app.graph.dialogue import dialogue_links
 from app.hcag_adapter import HCAGAdapter
 from app.ingestion import IngestionService
+from app.retrieval import semantic
 
 
 def chunk(session, speaker, text):
@@ -15,6 +16,84 @@ def chunk(session, speaker, text):
         "text": f"2024-01-01\n{speaker}: {text}",
         "metadata_json": json.dumps({"session_date_time": "2024-01-01", "dia_ids": [session]}),
     }
+
+
+def test_semantic_session_survives_activation_and_dialogue_cutoff(graph, monkeypatch):
+    class LocalModel:
+        model_name = "local-test"
+        semantic = True
+
+        def embed_query(self, text):
+            return [1.0, 0.0]
+
+    model = LocalModel()
+    monkeypatch.setattr(semantic, "get_semantic_provider", lambda: model)
+    monkeypatch.setattr(graph_ranker, "get_semantic_provider", lambda: model)
+    monkeypatch.setattr(settings, "hcag_activation", "on")
+    monkeypatch.setattr(activation, "_hot_set", activation.HotSet(100_000))
+    adapter = HCAGAdapter(graph)
+    project = IngestionService(graph, adapter).create_project("Journal")
+    records = [
+        chunk("travel", "Rae", "I spent a fortnight in Oslo."),
+        chunk("other", "Rae", "I bought a vacation guide."),
+    ]
+    for record, vector in zip(records, ([1.0, 0.0], [0.0, 1.0]), strict=True):
+        record.update(
+            embedding=vector, embedding_model=model.model_name, source_title=record["item_id"]
+        )
+    monkeypatch.setattr(graph, "list_nodes", lambda *args, **kw: records)
+    monkeypatch.setattr(graph, "neighbour_items", lambda *args, **kw: [])
+    monkeypatch.setattr(
+        graph,
+        "activation_chunks_for_items",
+        lambda p, ids: [r for r in records if r["item_id"] in ids],
+    )
+    candidates, trace = activation.activate(graph, project, "Where did Rae vacation?")
+    assert trace.sources[0] == ("travel", 1.0)
+    assert len(candidates) == 2
+    assert all("activation_rank" not in record for record in records)
+    hits = adapter.retrieve_context(project, "Where did Rae vacation?")
+    hit = next(h for h in hits if h.chunk_id == "chunk-travel")
+    assert hit.metadata["score_components"]["semantic_support"] > 0
+    assert not hit.metadata["score_components"].get("dialogue")
+
+
+def test_semantic_support_is_bounded_and_excludes_other_models_and_documents(monkeypatch):
+    class LocalModel:
+        model_name = "local-test"
+        semantic = True
+
+        def embed_query(self, text):
+            return [1.0, 0.0]
+
+    model = LocalModel()
+    monkeypatch.setattr(graph_ranker, "get_semantic_provider", lambda: model)
+    records = [
+        dict(
+            chunk(str(i), "Ari", "Annual report"),
+            embedding=[1.0, 0.0],
+            embedding_model=model.model_name,
+            source_title=str(i),
+            activation_rank=i + 1 if i < 5 else None,
+        )
+        for i in range(6)
+    ]
+
+    def boosted():
+        hits = graph_ranker.rank_records(
+            records, "Annual report", None, 6, rerank=False, corpus=(6, {})
+        )
+        return [h.chunk_id for h in hits if h.metadata["score_components"].get("semantic_support")]
+
+    assert len(boosted()) == 5
+    for r in records[1:]:
+        r["embedding_model"] = "old"
+    assert boosted() == ["chunk-0"]
+    model.semantic = False
+    assert not boosted()
+    model.semantic = True
+    records[0]["metadata_json"] = "{}"
+    assert not boosted()
 
 
 def test_named_speaker_and_cross_session_entity_outweigh_a_name_alone():

@@ -237,6 +237,13 @@ def activate(
             scores, _ = dialogue_links(list(candidates.values()), query)
     for chunk_id, score in scores.items():
         candidates[chunk_id] = {**candidates[chunk_id], "dialogue_score": score}
+    # Preserve the original question's dense ranking across lexical rewrites.
+    # Copy annotations onto request-local records only.
+    if getattr(provider, "semantic", False):
+        for rank, hit in enumerate(recall[:5], 1):
+            chunk_id = hit.get("id")
+            if chunk_id in candidates and hit.get("embedding_model") == provider.model_name:
+                candidates[chunk_id] = {**candidates[chunk_id], "activation_rank": rank}
     trace = ActivationTrace(
         windows=windows,
         sources=sources,
