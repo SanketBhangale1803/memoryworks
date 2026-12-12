@@ -28,6 +28,7 @@ def test_transcript_keeps_relative_phrase_and_absolute_date_with_the_turn():
         {"date_time": stamp, "dia_ids": ["a", "b"]},
     )
     assert chunks[0].text.splitlines() == [
-        "[Kay] Arrived yesterday (31 December 2024).",
-        "[Kai] See you next Friday (3 January 2025).",
+        stamp,
+        "Kay: Arrived yesterday (31 December 2024).",
+        "Kai: See you next Friday (3 January 2025).",
     ]

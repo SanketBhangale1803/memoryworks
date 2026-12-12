@@ -29,6 +29,8 @@ def test_transcript_preserves_turns_context_and_captions(graph):
     seen = []
     for chunk in chunks:
         meta = json.loads(chunk["metadata_json"])
+        assert chunk["text"].splitlines()[0] == meta["session_date_time"]
+        assert chunk["text"].splitlines()[1].startswith("Jordan: ")
         assert "June" in meta["section"]
         assert {"jordan", "maya", "june"} <= set(chunk["search_terms"])
         assert meta["speakers"] == ["Jordan", "Maya"]

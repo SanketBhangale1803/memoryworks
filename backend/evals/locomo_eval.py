@@ -151,6 +151,10 @@ def summary(rows: list[dict]) -> dict:
     scores = {cat: mean(r["f1"] for r in rows if r["category"] == cat) for cat in categories}
     latencies = sorted(row["latency_ms"] for row in rows)
     recalls = [r["recall"] for r in rows if r["recall"] is not None]
+    category_recall = {}
+    for cat in categories:
+        values = [r["recall"] for r in rows if r["category"] == cat and r["recall"] is not None]
+        category_recall[cat] = round(100 * mean(values), 3) if values else None
     abstentions = [
         not r["sufficient"] and r["kind"] != "clarification" for r in rows if r["category"] == 5
     ]
@@ -161,6 +165,7 @@ def summary(rows: list[dict]) -> dict:
         "overall_f1": round(100 * mean(r["f1"] for r in rows), 3),
         "adversarial_insufficient_pct": round(100 * mean(abstentions), 3) if abstentions else None,
         "recall_at_k": round(100 * mean(recalls), 3) if recalls else None,
+        "category_recall_at_k": category_recall,
         "p50_ms": latencies[math.ceil(0.50 * len(rows)) - 1],
         "p95_ms": latencies[math.ceil(0.95 * len(rows)) - 1],
     }

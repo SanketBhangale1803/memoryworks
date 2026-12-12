@@ -19,4 +19,5 @@ def test_macro_averages_categories_and_recall_excludes_unlabelled():
     assert report["macro_f1"] == 50
     assert report["overall_f1"] == pytest.approx(66.667)
     assert report["recall_at_k"] == 50
+    assert report["category_recall_at_k"] == {1: None, 4: 50}
     assert (report["p50_ms"], report["p95_ms"]) == (12, 100)

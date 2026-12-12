@@ -34,7 +34,7 @@ def source_chunks(content: str, transcript: dict | None = None) -> list[Document
     for start in range(0, len(turns), 6):
         group = turns[start : start + 6]
         speakers = list(dict.fromkeys(speaker for speaker, _ in group))
-        text = "\n".join(f"[{speaker}] {message}" for speaker, message in group)
+        text = "\n".join([stamp, *(f"{speaker}: {message}" for speaker, message in group)])
         end = start + len(group)
         chunks.append(
             DocumentChunk(
