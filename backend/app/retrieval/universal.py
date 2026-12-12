@@ -616,19 +616,26 @@ def universal_evidence_answer(query: str, evidence: list[GraphEvidence]) -> dict
     seen_lines: set[str] = set()
     source_counts: dict[str, int] = {}
     conversation = bool(speaker_names) and speaker_turn(ranked[0][3]) is not None
+    if conversation:
+        # A question someone asked is not evidence of a fact ("What music do
+        # you play?" says nothing about what they play), unless nothing else matched.
+        statements = [entry for entry in ranked if not entry[1].rstrip().endswith("?")]
+        ranked = statements or ranked
     when = when_said(ranked[0][2].text, ranked[0][3]) if when_question and conversation else ""
+    # A dated answer needs the turn that dates it, not other events on other days.
+    limit, floor = (2, 0.8) if when else (5, 0.5)
     for score, line, item, _source_line in ranked:
         normalized = " ".join(line.casefold().split())
         if normalized in seen_lines or source_counts.get(item.chunk_id, 0) >= 2:
             continue
         # Turns that score far below the best one are other conversation, not
         # more of the answer.
-        if conversation and score < ranked[0][0] * 0.5:
+        if conversation and score < ranked[0][0] * floor:
             break
         seen_lines.add(normalized)
         source_counts[item.chunk_id] = source_counts.get(item.chunk_id, 0) + 1
         findings.append((line, item))
-        if len(findings) >= 5:
+        if len(findings) >= limit:
             break
 
     answer_lines = [

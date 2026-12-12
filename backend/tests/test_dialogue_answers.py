@@ -81,3 +81,43 @@ def test_question_about_the_wrong_person_is_not_answered_with_someone_elses_turn
 )
 def test_relative_time_resolution(said, expected):
     assert resolve_relative_time(said, date(2023, 5, 8)) == expected
+
+
+CAMPING = [
+    GraphEvidence(
+        "k1",
+        """2:00 pm on 25 May, 2023
+Melanie: We're thinking about going camping next month.
+Caroline: Where would you go camping, Melanie?""",
+        "document",
+        "Session 2",
+        "",
+        score=40,
+    ),
+    GraphEvidence(
+        "k2",
+        """3:00 pm on 20 July, 2023
+Melanie: I'll always remember our camping trip last year when we saw the meteor shower.
+Melanie: Which camping gear do you use?""",
+        "document",
+        "Session 9",
+        "",
+        score=40,
+    ),
+]
+
+
+def test_a_dated_answer_keeps_only_the_turns_that_date_it():
+    result = universal_evidence_answer("When is Melanie planning on going camping?", CAMPING)
+    lines = result["answer"].splitlines()
+
+    assert lines[0] == "**June 2023**"
+    assert "camping next month" in lines[1]
+    assert len(lines) <= 3
+
+
+def test_questions_asked_in_a_conversation_are_not_evidence():
+    result = universal_evidence_answer("What camping trips has Melanie been on?", CAMPING)
+
+    assert "meteor shower" in result["answer"]
+    assert "Which camping gear do you use?" not in result["answer"]
