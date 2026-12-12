@@ -14,6 +14,7 @@ from typing import Literal
 from app.core.config import settings
 
 from .extractors import DocumentChunk, chunk_document
+from .transcripts import source_chunks
 
 Action = Literal["accept", "trim", "reject"]
 
@@ -60,6 +61,7 @@ def admit(
     content: str,
     *,
     existing_chunks_in_workspace: int = 0,
+    transcript: dict | None = None,
 ) -> Decision:
     """Decide whether one source may enter the workspace's memory."""
     label = title.strip() or source_type or "This source"
@@ -70,7 +72,7 @@ def admit(
             f"{label} is not text: it looks like {binary}. MemoryWorks indexes text only.",
             0,
         )
-    chunks = chunk_document(content)
+    chunks = source_chunks(content, transcript)
     cap = max(0, int(settings.max_chunks_per_source))
     quota = max(0, int(settings.workspace_chunk_quota))
     planned = min(len(chunks), cap) if cap else len(chunks)
@@ -83,6 +85,14 @@ def admit(
             0,
         )
     if cap and len(chunks) > cap:
+        if chunks[0].metadata.get("dia_ids"):
+            return Decision(
+                "trim",
+                f"{label} exceeds the {cap:,}-chunk cap. Indexed complete turns only.",
+                cap,
+                content="\n".join(content.splitlines()[: chunks[cap - 1].line_end]),
+                partially_indexed=True,
+            )
         return Decision(
             "trim",
             f"{label} is {len(chunks):,} chunks, beyond the {cap:,}-chunk source cap; only "
