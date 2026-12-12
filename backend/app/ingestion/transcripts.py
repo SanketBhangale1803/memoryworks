@@ -31,11 +31,23 @@ def source_chunks(content: str, transcript: dict | None = None) -> list[Document
             return chunk_document(content)
         turns.append((speaker.strip(), ground_dates(message.strip(), session)))
     chunks = []
-    for start in range(0, len(turns), 6):
-        group = turns[start : start + 6]
+    start = 0
+    while start < len(turns):
+        end = start
+        size = _token_count(stamp)
+        while end < len(turns):
+            speaker, message = turns[end]
+            cost = _token_count(f"{speaker}: {message}") + 1
+            if end > start and size + cost > 480:
+                break
+            size += cost
+            end += 1
+        # Keep a question with its reply when the boundary falls between them.
+        if end < len(turns) and end - start > 1 and turns[end - 1][1].endswith("?"):
+            end -= 1
+        group = turns[start:end]
         speakers = list(dict.fromkeys(speaker for speaker, _ in group))
         text = "\n".join([stamp, *(f"{speaker}: {message}" for speaker, message in group)])
-        end = start + len(group)
         chunks.append(
             DocumentChunk(
                 text=text,
@@ -50,4 +62,5 @@ def source_chunks(content: str, transcript: dict | None = None) -> list[Document
                 },
             )
         )
+        start = end
     return chunks

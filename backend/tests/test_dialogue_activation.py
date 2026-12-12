@@ -1,7 +1,10 @@
 import json
 
+from app.core.config import settings
 from app.graph import activation
 from app.graph.dialogue import dialogue_links
+from app.hcag_adapter import HCAGAdapter
+from app.ingestion import IngestionService
 
 
 def chunk(session, speaker, text):
@@ -62,3 +65,28 @@ def test_entity_expansion_is_one_bounded_hop_and_does_not_mutate_cached_turns(mo
     assert [record["id"] for record in records] == ["chunk-first", "chunk-next"]
     assert all(record["dialogue_score"] > 0 for record in records)
     assert "dialogue_score" not in seed and "dialogue_score" not in linked
+
+
+def test_retrieval_keeps_linked_session_and_drops_name_only_match(graph, monkeypatch):
+    monkeypatch.setattr(settings, "hcag_activation", "on")
+    adapter = HCAGAdapter(graph)
+    service = IngestionService(graph, adapter)
+    project = service.create_project("Field trip")
+    for index, turn in enumerate(
+        [
+            "Alex: My mentor grew up in Bergen.",
+            "Jess: We visited Bergen in autumn.",
+            "Alex: My bicycle is blue.",
+        ],
+        start=1,
+    ):
+        date = f"2024-02-0{index}"
+        service.ingest_item(
+            project,
+            "document",
+            date,
+            f"{date}\n{turn}",
+            metadata={"transcript": {"date_time": date, "dia_ids": [str(index)]}},
+        )
+    hits = adapter.retrieve_context(project, "Where did Alex's mentor grow up?")
+    assert [item.metadata["dia_ids"] for item in hits] == [["1"], ["2"]]
