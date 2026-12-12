@@ -114,6 +114,29 @@ def test_recommendations_find_personal_experience_without_keyword_overlap():
     assert dialogue_links(records, "What might Jo and Sam enjoy?") == ({}, [])
 
 
+def test_inference_uses_known_attributes_and_avoids_sentence_starters_as_links():
+    records = [
+        chunk("concert", "Jo", "Recently I joined a choir in Bergen."),
+        chunk("trip", "Kai", "We toured Bergen."),
+        chunk("noise", "Kai", "Recently I ordered some lamps."),
+    ]
+    scores, keys = dialogue_links(records, "Would Jo consider a musical activity?")
+    assert "speaker:jo:music" in keys and "bergen" in keys
+    assert "recently" not in keys
+    assert scores["chunk-concert"] > scores["chunk-trip"] > 0
+    assert "chunk-noise" not in scores
+    # A factual query still requires the named instance.
+    assert dialogue_links(records, "Did Jo direct a musical?") == ({}, [])
+
+
+def test_inference_restores_a_silent_e_without_indexing_the_derived_word():
+    record = chunk("lesson", "Ari", "I play the flute.")
+    scores, keys = dialogue_links([record], "Would Ari want to be a flutist?")
+    assert set(scores) == {"chunk-lesson"}
+    assert "speaker:ari:instrument" in keys
+    assert "flutist" not in record["text"]
+
+
 def test_only_matching_dated_turn_gets_a_temporal_boost():
     records = [
         chunk("plain", "Rae", "I passed the exam.\nRae: Snow fell yesterday (7 May 2023)."),

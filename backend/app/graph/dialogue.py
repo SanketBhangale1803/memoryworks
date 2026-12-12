@@ -22,6 +22,8 @@ _LIST = re.compile(
 )
 _FIRST_PERSON = re.compile(r"\b(?:I|my|we|our)\b", re.I)
 _INFERENCE = {"would", "might", "likely", "probably"}
+_DERIVED = re.compile(r"(\w{4,}?)(?:ial|al|ing|ed|er|ist)")
+_MID_SENTENCE = re.compile(r"(?<=[\w,]\s)" + _WORDS.pattern)
 _SELF_REPORT = re.compile(
     r"\b(?:I (?:love|like|prefer|enjoy|want|plan|hope|hate|dislike|usually|often)"
     r"|I['’](?:m|ve)|my favou?rite"
@@ -102,7 +104,13 @@ def dialogue_links(records: list[dict], query: str) -> tuple[dict[str, float], l
     if inference:
         # For recommendations a related experience can support a judgement.
         # A factual question about a specific instance still needs that instance.
-        requested.update(attributes(list(words)))
+        # Match derived forms such as "musical" to an existing attribute.
+        # Only known vocabulary can expand a query, never an invented stem.
+        related = set(words)
+        for word in words:
+            if match := _DERIVED.fullmatch(word):
+                related.update((match[1], match[1] + "e"))
+        requested.update(attributes(list(related)))
     turns = list(_turns(records, requested, inference, bool(WHEN_QUESTION_RE.match(query))))
     if not turns:
         return {}, []
@@ -115,7 +123,7 @@ def dialogue_links(records: list[dict], query: str) -> tuple[dict[str, float], l
     listing = bool(addressed and requested and _LIST.search(query))
     topics = {_key(word) for word in words - _STOP - speakers if len(word) > 2}
     if personal:
-        topics -= _INFERENCE
+        topics -= _INFERENCE | {"think", "consider", "more", "person"}
     if listing:
         topics -= {"many", "list", "kind", "type"}
     if not topics and not personal:
@@ -156,9 +164,14 @@ def dialogue_links(records: list[dict], query: str) -> tuple[dict[str, float], l
             and _FIRST_PERSON.search(turn.message)
         )
         scores[turn.chunk] = max(scores[turn.chunk], score * 1.5 if dated or example else score)
-        for name in sorted(turn.mentions - words):
+        mentions = turn.mentions - words
+        if personal and mentions:
+            # Sentence-initial capitalization alone is a weak reason to
+            # draw in another session when inferring someone's preferences.
+            mentions.intersection_update(_MID_SENTENCE.findall(turn.message.casefold()))
+        for name in sorted(mentions):
             # Addressing a participant would link nearly every session.
-            if listing and name in speakers:
+            if (listing or personal) and name in speakers:
                 continue
             if name not in links or score > links[name][1]:
                 links[name] = turn, score
