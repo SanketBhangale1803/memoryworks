@@ -2173,18 +2173,24 @@ def llm_answer(
                 result[action_field] = [
                     str(action).strip() for action in actions if str(action).strip()
                 ][:20]
-            used = [
-                int(value)
-                for value in result.get("used_sources", [])
-                if str(value).isdigit()
-                and 1 <= int(value) <= len(evidence)
-                and f"[S{int(value)}]" in result["answer"]
-            ]
+            # The inline [S<n>] marks are the answer's claims of support; the
+            # used_sources list is only a summary of them, and models often
+            # leave it empty or write "S1". Reading the marks themselves keeps
+            # a cited answer from shipping raw "[S1]" to the reader.
+            used = list(
+                dict.fromkeys(
+                    int(value)
+                    for value in _CITATION_RE.findall(result["answer"])
+                    if 1 <= int(value) <= len(evidence)
+                )
+            )
             result["supporting_chunk_ids"] = [evidence[index - 1].chunk_id for index in used]
             for index in used:
                 result["answer"] = result["answer"].replace(
                     f"[S{index}]", f"[{evidence[index - 1].source_title}]"
                 )
+            # A mark pointing past the evidence cites nothing; drop it.
+            result["answer"] = _CITATION_RE.sub("", result["answer"]).replace(" .", ".")
             result["sufficient"] = bool(used) and not result["answer"].startswith(
                 "I do not have enough company memory"
             )

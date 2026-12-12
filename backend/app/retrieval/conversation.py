@@ -188,8 +188,11 @@ def evidence_names_subject(query: str, evidence_texts: list[str]) -> bool:
     }
     if not terms:
         return False
+    # Apostrophes are dropped by _normalize, so "Melanie's" arrives as
+    # "melanies"; the possessive must still find "Melanie" in the sources.
+    forms = terms | {term[:-1] for term in terms if len(term) > 4 and term.endswith("s")}
     corpus = " ".join(evidence_texts).casefold()
-    return any(re.search(rf"\b{re.escape(term)}\b", corpus) for term in terms)
+    return any(re.search(rf"\b{re.escape(term)}\b", corpus) for term in forms)
 
 
 def general_knowledge_answer(
