@@ -1,0 +1,64 @@
+import json
+
+from app.graph import activation
+from app.graph.dialogue import dialogue_links
+
+
+def chunk(session, speaker, text):
+    return {
+        "id": f"chunk-{session}",
+        "item_id": session,
+        "text": f"2024-01-01\n{speaker}: {text}",
+        "metadata_json": json.dumps({"session_date_time": "2024-01-01", "dia_ids": [session]}),
+    }
+
+
+def test_named_speaker_and_cross_session_entity_outweigh_a_name_alone():
+    records = [
+        chunk("one", "Rae", "My mentor Jules moved to Lisbon."),
+        chunk("two", "Jules", "My new institute opens in June."),
+        chunk("three", "Eve", "I saw the old library in Lisbon."),
+        chunk("four", "Eve", "Thank you Rae!"),
+        chunk("five", "Eve", "I need a mentor."),
+    ]
+    scores, names = dialogue_links(records, "Who is Rae's mentor?")
+    assert {"jules", "lisbon"} <= set(names)
+    assert scores["chunk-one"] > scores["chunk-five"]
+    assert scores["chunk-two"] > 0 and scores["chunk-three"] > 0
+    assert not scores.get("chunk-four")
+
+
+def test_entity_expansion_is_one_bounded_hop_and_does_not_mutate_cached_turns(monkeypatch):
+    seed = chunk("first", "Alex", "My mentor grew up in Bergen.")
+    linked = chunk("next", "Jess", "We left Bergen for Madrid.")
+
+    class Store:
+        def __init__(self):
+            self.calls = []
+
+        def activate_sources(self, project, vector, terms, *, limit, **kwargs):
+            assert project == "p"
+            self.calls.append(terms)
+            if len(self.calls) == 1:
+                return [("first", 1.0)]
+            assert terms == ["bergen"] and limit <= 6
+            return [("next", 0.5)]
+
+        def neighbour_items(self, *args, **kwargs):
+            return []
+
+        def activation_chunks_for_items(self, project, ids):
+            return [record for record in [seed, linked] if record["item_id"] in ids]
+
+        def nearest_chunks(self, *args, **kwargs):
+            return []
+
+    monkeypatch.setattr(activation, "SOURCE_LIMIT", 1)
+    monkeypatch.setattr(activation, "_hot_set", activation.HotSet(100_000))
+    store = Store()
+    records, trace = activation.activate(store, "p", "Where did Alex's mentor live?")
+    assert len(store.calls) == 2
+    assert trace.neighbours == ["next"]
+    assert [record["id"] for record in records] == ["chunk-first", "chunk-next"]
+    assert all(record["dialogue_score"] > 0 for record in records)
+    assert "dialogue_score" not in seed and "dialogue_score" not in linked
