@@ -20,6 +20,7 @@ from concurrent.futures import ProcessPoolExecutor
 from functools import lru_cache
 from pathlib import Path
 from statistics import mean
+from unittest.mock import patch
 
 from nltk.stem import PorterStemmer
 
@@ -85,6 +86,50 @@ def ingest(ingestion, project: str, conversation: dict) -> dict:
     return line_ids
 
 
+def diagnose_misses(row, turns, active_sessions, ranks):
+    """Classify each missing turn once, after ask. Neither gold nor labels reach retrieval."""
+    from app.graph.dialogue import _STOP, _WORDS
+
+    expected = set(row["evidence"])
+    retrieved = set(row["retrieved"])
+    if not expected - retrieved:
+        return []
+    partial = bool(expected & retrieved)
+    # A partial evidence set alone could be a chain of reasoning. Look for
+    # enumeration in the answer before its explanation, or a list/count request.
+    answer = re.split(r";|\b(?:because|since|but|so)\b", row["gold"], flags=re.I)[0].strip(" ,")
+    enumeration = re.search(r",|\band\b", answer, re.I) and not re.match(
+        r"(?:yes|no)\b", answer, re.I
+    )
+    list_answer = enumeration or re.search(r"\b(?:how many|list)\b", row["question"], re.I)
+
+    def terms(text):
+        words = (word.lower().removesuffix("'s") for word in _WORDS.findall(text))
+        return {stem(word) for word in words if len(word) > 2 and word not in _STOP}
+
+    topics = terms(row["question"])
+    misses = []
+    for dia in sorted(expected - retrieved):
+        if dia not in turns:
+            misses.append({"dia_id": dia, "bucket": "invalid_id"})
+            continue
+        session, turn = turns[dia]
+        text = turn["text"] + " " + (turn.get("blip_caption") or "")
+        shared = (topics - terms(turn["speaker"])) & terms(text)
+        if session not in active_sessions:
+            bucket = "inactive"
+        elif partial and list_answer:
+            bucket = "partial_list"
+        elif not shared:
+            bucket = "vocabulary"
+        else:
+            bucket = "rank"
+        misses.append(
+            {"dia_id": dia, "bucket": bucket, "rank": ranks.get(dia), "shared": sorted(shared)}
+        )
+    return misses
+
+
 def evaluate(sample: dict, k: int) -> list[dict]:
     from app.core.config import settings
     from app.graph import activation
@@ -104,18 +149,37 @@ def evaluate(sample: dict, k: int) -> list[dict]:
         ingestion = IngestionService(graph, hcag)
         project = ingestion.create_project(sample["sample_id"])
         line_ids = ingest(ingestion, project, sample["conversation"])
+        turns = {
+            turn["dia_id"]: (name, turn)
+            for name in line_ids
+            for turn in sample["conversation"][name]
+        }
         passages = {}
+        sessions = {}
+        indexed_tokens = 0
         for chunk in graph.vertices["KnowledgeChunk"].values():
             meta = json.loads(chunk["metadata_json"])
+            sessions[chunk["id"]] = meta["source_id"]
+            indexed_tokens += meta["token_count"]
             # Legacy document chunks have line ranges but no turn metadata.
             ids = line_ids[meta["source_id"]][meta["line_start"] - 1 : meta["line_end"]]
             passages[chunk["id"]] = meta.get("dia_ids", ids)
         service = RetrievalService(hcag)
+        activate = activation.activate
+        activated = set()
+
+        def observe(*args, **kwargs):
+            candidates, trace = activate(*args, **kwargs)
+            activated.update(trace.candidate_ids)
+            return candidates, trace
+
         rows = []
         for qa in sample["qa"]:
-            started = time.perf_counter()
-            result = service.ask(project, qa["question"], scope="project")
-            elapsed = (time.perf_counter() - started) * 1000
+            activated.clear()
+            with patch.object(activation, "activate", observe):
+                started = time.perf_counter()
+                result = service.ask(project, qa["question"], scope="project")
+                elapsed = (time.perf_counter() - started) * 1000
             trace = result.get("retrieval_trace", {})
             swarm = trace.get("plan", {}).get("context_activation_swarm", {})
             compiled = swarm.get("compiled_context", {})
@@ -129,6 +193,7 @@ def evaluate(sample: dict, k: int) -> list[dict]:
             rows.append(
                 {
                     "sample": sample["sample_id"],
+                    "indexed_tokens": indexed_tokens,
                     "question": qa["question"],
                     "category": category,
                     "gold": gold if category != 5 else "abstain",
@@ -142,6 +207,13 @@ def evaluate(sample: dict, k: int) -> list[dict]:
                     "recall": len(found & expected) / len(expected) if expected else None,
                 }
             )
+            if category in (1, 3):
+                ranks = {}
+                for rank, chunk in enumerate(chunks, 1):
+                    for dia in passages.get(chunk, []):
+                        ranks.setdefault(dia, rank)
+                active_sessions = {sessions[c] for c in activated if c in sessions}
+                rows[-1]["misses"] = diagnose_misses(rows[-1], turns, active_sessions, ranks)
         print(sample["sample_id"], summary(rows), flush=True)
         return rows
 
@@ -160,6 +232,15 @@ def summary(rows: list[dict]) -> dict:
     ]
     return {
         "n": len(rows),
+        "indexed_tokens": sum({r.get("sample"): r.get("indexed_tokens", 0) for r in rows}.values()),
+        "misses": {
+            cat: dict(
+                Counter(
+                    m["bucket"] for r in rows if r["category"] == cat for m in r.get("misses", [])
+                )
+            )
+            for cat in (1, 3)
+        },
         "category_f1": {cat: round(100 * value, 3) for cat, value in scores.items()},
         "macro_f1": round(100 * mean(scores.values()), 3),
         "overall_f1": round(100 * mean(r["f1"] for r in rows), 3),
