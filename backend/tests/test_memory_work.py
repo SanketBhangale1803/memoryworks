@@ -636,3 +636,30 @@ def _large_work(graph):
                 ),
             )
     return project_id, work_id, evidence, trace
+
+
+def test_a_long_worker_brief_mentioning_messages_and_people_is_not_a_team_notification(graph):
+    ingestion, work = _services(graph)
+    project_id = ingestion.create_project("Worker briefs")
+
+    objective = (
+        "[GPT] Overnight: improve long-conversation memory. Link people, places and events "
+        "across sessions and put the before/after numbers in each commit message."
+    )
+    assert not work._is_direct_notification(objective)
+
+    result = work.create(
+        project_id, objective, workspace_id="ws_test", requested_by="Test operator"
+    )
+
+    assert result["target_connector"] != "slack"
+    assert result["worker"] == "GPT"
+    assert not result["context"].get("action_only")
+
+
+def test_direct_notification_still_recognises_polite_instructions():
+    assert MemoryWorkService._is_direct_notification("Please tell the whole team we ship at 5")
+    assert MemoryWorkService._is_direct_notification("can you remind everyone about standup")
+    assert not MemoryWorkService._is_direct_notification(
+        "Review the people page and fix the message about teams"
+    )

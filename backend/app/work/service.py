@@ -118,6 +118,10 @@ class MemoryWorkService:
     ) -> dict[str, Any]:
         objective = " ".join(objective.split())
         worker = worker.strip()
+        if not worker:
+            # "[GPT] Fix ..." names the worker the way the team assigns work.
+            tagged = re.match(r"\[([A-Za-z][\w .-]{0,30})\]", objective)
+            worker = tagged.group(1).strip() if tagged else ""
         work_id = new_id("work")
         connector = self._connector(objective)
         external_action = self._requires_external_action(objective, connector)
@@ -986,17 +990,18 @@ class MemoryWorkService:
             r"(?:message|update|announcement)\s+(?:that|saying)\b",
             lowered,
         )
-        return bool(
-            explicit_slack_copy
-            or (
-                re.search(
-                    r"\b(?:notify|announce\s+to|message|tell|remind|send\s+(?:a\s+)?"
-                    r"(?:notification|message|update)\s+to)\b",
-                    lowered,
-                )
-                and re.search(r"\b(?:team|everyone|group|people|staff|colleagues)\b", lowered)
-            )
+        # "Notify the team ..." is an instruction only when it is the instruction:
+        # the verb opens the objective and names its audience straight away. A
+        # long brief that mentions a "commit message" and "people" somewhere is
+        # work for someone, not a team announcement.
+        direct_notification = re.match(
+            r"(?:please\s+)?(?:(?:can|could|would)\s+you\s+)?"
+            r"(?:notify|announce\s+to|message|tell|remind|send\s+(?:a\s+)?"
+            r"(?:notification|message|update)\s+to)\s+(?:[\w'-]+\s+){0,3}?"
+            r"(?:team|everyone|group|people|staff|colleagues)\b",
+            lowered.strip(),
         )
+        return bool(explicit_slack_copy or direct_notification)
 
     @staticmethod
     def _direct_slack_message(objective: str) -> str:
