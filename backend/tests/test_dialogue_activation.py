@@ -1,0 +1,136 @@
+import json
+
+from app.core.config import settings
+from app.graph import activation
+from app.graph.dialogue import dialogue_links
+from app.hcag_adapter import HCAGAdapter
+from app.ingestion import IngestionService
+
+
+def chunk(session, speaker, text):
+    return {
+        "id": f"chunk-{session}",
+        "item_id": session,
+        "text": f"2024-01-01\n{speaker}: {text}",
+        "metadata_json": json.dumps({"session_date_time": "2024-01-01", "dia_ids": [session]}),
+    }
+
+
+def test_named_speaker_and_cross_session_entity_outweigh_a_name_alone():
+    records = [
+        chunk("one", "Rae", "My mentor Jules moved to Lisbon."),
+        chunk("two", "Jules", "My new institute opens in June."),
+        chunk("three", "Eve", "I saw the old library in Lisbon."),
+        chunk("four", "Eve", "Thank you Rae!"),
+        chunk("five", "Eve", "I need a mentor."),
+    ]
+    scores, names = dialogue_links(records, "Who is Rae's mentor?")
+    assert {"jules", "lisbon"} <= set(names)
+    assert scores["chunk-one"] > scores["chunk-five"]
+    assert scores["chunk-two"] > 0 and scores["chunk-three"] > 0
+    assert not scores.get("chunk-four")
+
+
+def test_entity_expansion_is_one_bounded_hop_and_does_not_mutate_cached_turns(monkeypatch):
+    seed = chunk("first", "Alex", "My mentor grew up in Bergen.")
+    linked = chunk("next", "Jess", "We left Bergen for Madrid.")
+
+    class Store:
+        def __init__(self):
+            self.calls = []
+
+        def activate_sources(self, project, vector, terms, *, limit, **kwargs):
+            assert project == "p"
+            self.calls.append(terms)
+            if len(self.calls) == 1:
+                return [("first", 1.0)]
+            assert terms == ["bergen"] and limit <= 6
+            return [("next", 0.5)]
+
+        def neighbour_items(self, *args, **kwargs):
+            return []
+
+        def activation_chunks_for_items(self, project, ids):
+            return [record for record in [seed, linked] if record["item_id"] in ids]
+
+        def nearest_chunks(self, *args, **kwargs):
+            return []
+
+    monkeypatch.setattr(activation, "SOURCE_LIMIT", 1)
+    monkeypatch.setattr(activation, "_hot_set", activation.HotSet(100_000))
+    store = Store()
+    records, trace = activation.activate(store, "p", "Where did Alex's mentor live?")
+    assert len(store.calls) == 2
+    assert trace.neighbours == ["next"]
+    assert [record["id"] for record in records] == ["chunk-first", "chunk-next"]
+    assert all(record["dialogue_score"] > 0 for record in records)
+    assert "dialogue_score" not in seed and "dialogue_score" not in linked
+
+
+def test_retrieval_keeps_linked_session_and_drops_name_only_match(graph, monkeypatch):
+    monkeypatch.setattr(settings, "hcag_activation", "on")
+    adapter = HCAGAdapter(graph)
+    service = IngestionService(graph, adapter)
+    project = service.create_project("Field trip")
+    for index, turn in enumerate(
+        [
+            "Alex: My mentor grew up in Bergen.",
+            "Jess: We visited Bergen in autumn.",
+            "Alex: My bicycle is blue.",
+        ],
+        start=1,
+    ):
+        date = f"2024-02-0{index}"
+        service.ingest_item(
+            project,
+            "document",
+            date,
+            f"{date}\n{turn}",
+            metadata={"transcript": {"date_time": date, "dia_ids": [str(index)]}},
+        )
+    hits = adapter.retrieve_context(project, "Where did Alex's mentor grow up?")
+    assert [item.metadata["dia_ids"] for item in hits] == [["1"], ["2"]]
+
+
+def test_attribute_queries_connect_sessions_even_without_the_category_word(graph, monkeypatch):
+    monkeypatch.setattr(settings, "hcag_activation", "on")
+    adapter = HCAGAdapter(graph)
+    service = IngestionService(graph, adapter)
+    project = service.create_project("Household notes")
+    turns = [
+        "Ada: My dog Pippin needs another walk.",
+        "Ada: I adopted a cat called Rosie.",
+        "Ada: My parrot likes to sing.",
+        "Rin: My hamster is sleeping.",
+        "Ada: I enrolled in a counseling program.",
+        "Ada: We ordered a laptop and a monitor.",
+        *(f"Rin: The dog in room {number} went outside." for number in range(10)),
+    ]
+    for index, turn in enumerate(turns, start=1):
+        date = f"2025-02-{index:02d}"
+        service.ingest_item(
+            project,
+            "document",
+            date,
+            f"{date}\n{turn}",
+            metadata={"transcript": {"date_time": date, "dia_ids": [str(index)]}},
+        )
+    hits = adapter.retrieve_context(project, "How many pets does Ada have?")
+    assert {item.metadata["dia_ids"][0] for item in hits[:3]} == {"1", "2", "3"}
+    assert all("pet" not in item.text for item in hits)
+    career = adapter.retrieve_context(project, "What is Ada's career path?")
+    assert "counseling program" in career[0].text
+    equipment = adapter.retrieve_context(project, "What equipment did Ada order?")
+    assert "laptop" in equipment[0].text
+    chunks = graph.list_nodes(project, "KnowledgeChunk")
+    assert "speaker:ada:pet" in chunks[0]["search_terms"]
+    assert "speaker:ada:pet" not in chunks[3]["search_terms"]
+
+    # Force a saturated first pass and remove vector recall. The indexed
+    # speaker/attribute probe must recover the other sessions on its own.
+    monkeypatch.setattr(activation, "SOURCE_LIMIT", 1)
+    monkeypatch.setattr(graph, "nearest_chunks", lambda *args, **kwargs: [])
+    candidates, trace = activation.activate(graph, project, "How many pets does Ada have?")
+    assert trace.widened
+    assert len(trace.neighbours) <= activation.NEIGHBOUR_LIMIT
+    assert {chunk["id"] for chunk in chunks[:3]} <= {c["id"] for c in candidates}

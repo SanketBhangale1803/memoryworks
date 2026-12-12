@@ -406,7 +406,20 @@ class HCAGAdapter:
             matched_queries = list(dict.fromkeys(matches.get(chunk_id, [])))
             item.metadata["matched_query_variants"] = matched_queries
             item.score += min(10.0, max(0, len(matched_queries) - 1) * 2.5)
-        return sorted(merged.values(), key=lambda item: item.score, reverse=True)[:24]
+        ranked = sorted(merged.values(), key=lambda item: item.score, reverse=True)[:24]
+        # Speakers recur in every session. A speaker match alone is poor
+        # evidence when a turn or linked event also matches the topic.
+        if ranked and all(item.metadata.get("dia_ids") for item in ranked):
+            strengths = [
+                item.metadata.get("score_components", {}).get("dialogue", 0) for item in ranked
+            ]
+            threshold = max(strengths) / 3
+            return [
+                item
+                for item, strength in zip(ranked, strengths, strict=True)
+                if strength >= threshold
+            ]
+        return ranked
 
     def detect_boundary(self, previous_query: str, current_query: str) -> str:
         if not previous_query:

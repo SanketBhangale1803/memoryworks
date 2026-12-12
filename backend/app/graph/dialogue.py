@@ -1,0 +1,112 @@
+"""A query-local graph of speakers and named mentions in activated dialogue."""
+
+from __future__ import annotations
+
+import calendar
+import json
+import math
+import re
+from collections import Counter, defaultdict
+from dataclasses import dataclass
+
+from .attributes import attribute_keys, attributes, requested_attributes
+
+_WORDS = re.compile(r"[^\W\d_][\w'-]*", re.UNICODE)
+_CALENDAR = {name.casefold() for name in (*calendar.month_name, *calendar.day_name)}
+_STOP = frozenset(
+    "the this there that these those where when which what who whom whose why how and for from"
+    " are was were been has had have did does can could would should will about with his her she"
+    " him they their them into some any like just really you your our yes but not also".split()
+)
+
+
+def _key(word: str) -> str:
+    word = word.casefold().removesuffix("'s")
+    for suffix in ("ing", "ed", "s"):
+        if len(word) >= len(suffix) + 4 and word.endswith(suffix):
+            return word.removesuffix(suffix)
+    return word
+
+
+@dataclass
+class Turn:
+    chunk: str
+    session: str
+    speaker: str
+    terms: set[str]
+    mentions: set[str]
+    facets: set[str]
+
+
+def _turns(records: list[dict], requested: set[str]):
+    for record in records:
+        raw = record.get("metadata_json") or {}
+        if isinstance(raw, str):
+            if '"session_date_time"' not in raw:
+                continue
+            try:
+                raw = json.loads(raw)
+            except ValueError:
+                continue
+        if not isinstance(raw, dict) or not raw.get("dia_ids") or not raw.get("session_date_time"):
+            continue
+        for line in record["text"].splitlines()[1:]:
+            name, sep, message = line.partition(": ")
+            if not sep or not name:
+                continue
+            words = _WORDS.findall(message)
+            terms = {_key(word) for word in words if len(word) > 2}
+            mentions = {word.casefold() for word in words if word.istitle() and len(word) > 2}
+            yield Turn(
+                record["id"],
+                record["item_id"],
+                name.casefold(),
+                terms,
+                mentions - _STOP - _CALENDAR,
+                attributes(words) & requested if requested else set(),
+            )
+
+
+def dialogue_links(records: list[dict], query: str) -> tuple[dict[str, float], list[str]]:
+    """Prefer evidence from the named speaker and propagate one hop via rare names."""
+    words = {word.casefold().removesuffix("'s") for word in _WORDS.findall(query)}
+    requested = requested_attributes(words)
+    turns = list(_turns(records, requested))
+    if not turns:
+        return {}, []
+    speakers = {turn.speaker for turn in turns}
+    addressed = {name for name in speakers if re.search(rf"\b{re.escape(name)}\b", query, re.I)}
+    topics = {_key(word) for word in words - _STOP - speakers if len(word) > 2}
+    if not topics:
+        return {}, []
+    counts = Counter(term for turn in turns for term in turn.terms & topics)
+    weights = {term: math.log1p(len(turns) / count) for term, count in counts.items()}
+    facet_count = sum(bool(turn.facets) for turn in turns)
+    facet_weight = math.log1p(len(turns) / max(1, facet_count))
+    frequency = Counter(name for turn in turns for name in turn.mentions)
+    scores: dict[str, float] = defaultdict(float)
+    links: dict[str, list[tuple[str, float]]] = defaultdict(list)
+    for turn in turns:
+        matches = turn.terms & topics
+        if not matches and not turn.facets:
+            continue
+        score = sum(weights[term] for term in matches)
+        if turn.facets:
+            score = max(score, facet_weight)
+        if turn.speaker in addressed:
+            score *= 1.8
+        scores[turn.chunk] = max(scores[turn.chunk], score)
+        for name in sorted(turn.mentions - words):
+            links[name].append((turn.session, score))
+    pivots = sorted(
+        links,
+        key=lambda name: max(score for _, score in links[name]) / math.sqrt(frequency[name]),
+        reverse=True,
+    )[:3]
+    for name in pivots:
+        source, strength = max(links[name], key=lambda pair: pair[1])
+        for turn in turns:
+            if turn.session != source and (name == turn.speaker or name in turn.mentions):
+                scores[turn.chunk] = max(scores[turn.chunk], strength * 0.7)
+    keys = [key for name in sorted(addressed) for key in attribute_keys(name, requested)]
+    return dict(scores), (keys + pivots)[:3]

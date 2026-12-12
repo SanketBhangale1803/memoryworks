@@ -25,6 +25,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from .base import GraphEvidence, GraphStore
+from .dialogue import dialogue_links
 
 logger = logging.getLogger(__name__)
 
@@ -211,6 +212,31 @@ def activate(
         chunk_id = str(chunk.get("id") or "")
         if chunk_id and chunk_id not in candidates:
             candidates[chunk_id] = chunk
+    scores, names = dialogue_links(list(candidates.values()), query)
+    if names and len(sources) == SOURCE_LIMIT and len(neighbours) < NEIGHBOUR_LIMIT:
+        # One extra source lookup when the first window was saturated. Charge
+        # these sessions to the existing neighbour budget and never recurse.
+        linked = store.activate_sources(
+            project_id, vector, names, windows=windows, limit=6, vector_weight=vector_weight
+        )
+        extra = [item for item, _ in linked if item not in source_ids and item not in neighbours][
+            : NEIGHBOUR_LIMIT - len(neighbours)
+        ]
+        if extra:
+            more, cached = hot_set().load(
+                project_id,
+                project_version,
+                extra,
+                lambda ids: store.activation_chunks_for_items(project_id, ids),
+            )
+            hits += cached
+            neighbours.extend(extra)
+            widened = True
+            for chunk in more:
+                candidates.setdefault(chunk["id"], chunk)
+            scores, _ = dialogue_links(list(candidates.values()), query)
+    for chunk_id, score in scores.items():
+        candidates[chunk_id] = {**candidates[chunk_id], "dialogue_score": score}
     trace = ActivationTrace(
         windows=windows,
         sources=sources,

@@ -636,8 +636,10 @@ def rank_prepared(
             and title.endswith((".js", ".jsx", ".ts", ".tsx", ".py", ".go", ".rs", ".java"))
         ):
             canonical_boost = 3
+        dialogue = float(record.get("dialogue_score") or 0)
         exact_score = (
             lexical
+            + 4.0 * dialogue
             + concept_score
             + service_boost
             + source_boost
@@ -679,6 +681,8 @@ def rank_prepared(
             "semantic_similarity": round(dense, 4),
             "temporal_memory": round(temporal_score, 3),
         }
+        if dialogue:
+            metadata["score_components"]["dialogue"] = round(4.0 * dialogue, 3)
         lane_scores = {
             "sparse_exact": round(exact_score, 3),
             "compressed_global": round(compressed_score, 3),

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 SERVICE_RE = re.compile(
@@ -83,6 +83,7 @@ class DocumentChunk:
     line_end: int
     token_count: int
     section: str
+    metadata: dict = field(default_factory=dict)
 
 
 TOKEN_COUNT_RE = re.compile(r"\w+|[^\w\s]", re.UNICODE)

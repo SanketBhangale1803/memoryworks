@@ -10,6 +10,7 @@ from typing import Any
 from app.audit import AuditService
 from app.core.database import connect, new_id, row, rows, utcnow
 from app.governance import ScopeService
+from app.graph.attributes import transcript_keys
 from app.graph.base import GraphStore
 from app.hcag_adapter import HCAGAdapter
 from app.hcag_adapter.memory_dynamics import reinforce_memory
@@ -18,8 +19,9 @@ from app.memory.company import CompanyMemoryService
 
 from .admission import Decision, admit
 from .documents import UnsupportedDocumentError
-from .extractors import chunk_document, extract_services, extract_signals
+from .extractors import extract_services, extract_signals
 from .safety import sanitize_for_index, sanitize_metadata
+from .transcripts import source_chunks
 
 SOURCE_VERTEX = {
     "repo_file": "File",
@@ -147,14 +149,17 @@ class IngestionService:
         metadata: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         source_type = source_type.casefold().strip()
-        admission = self.admission(project_id, source_type, title, content)
+        metadata = sanitize_metadata(dict(metadata or {}))
+        transcript = metadata.get("transcript")
+        admission = self.admission(project_id, source_type, title, content, transcript=transcript)
         if admission.action == "reject":
             raise UnsupportedDocumentError(admission.reason)
         counted_at, total = self._quota_counts.get(project_id, (0.0, 0))
         self._quota_counts[project_id] = (counted_at, total + admission.max_chunks)
         content = admission.content
-        metadata = sanitize_metadata(dict(metadata or {}))
         if admission.partially_indexed:
+            if isinstance(transcript, dict) and isinstance(transcript.get("dia_ids"), list):
+                transcript["dia_ids"] = transcript["dia_ids"][: len(content.splitlines()) - 1]
             metadata["partially_indexed"] = True
             metadata["admission"] = {
                 "action": admission.action,
@@ -253,7 +258,7 @@ class IngestionService:
             vertex_type,
             source_id,
         )
-        chunks = chunk_document(content)
+        chunks = source_chunks(content, transcript)
         chunk_ids: list[str] = []
         # A document's chunks, their edges, and its windows are written as a few
         # transactions instead of one request each (see ArcadeDBGraphStore.batch).
@@ -280,6 +285,8 @@ class IngestionService:
                     if value
                 )
                 retrieval_features = self.hcag.index_chunk(contextual_text)
+                if document_chunk.metadata.get("dia_ids"):
+                    retrieval_features["search_terms"].extend(transcript_keys(text))
                 memory = reinforce_memory(
                     project_id,
                     source_id,
@@ -309,6 +316,7 @@ class IngestionService:
                     "metadata_json": json.dumps(
                         {
                             "chunk_index": index,
+                            **document_chunk.metadata,
                             "line_start": document_chunk.line_start,
                             "line_end": document_chunk.line_end,
                             "token_count": document_chunk.token_count,
@@ -424,7 +432,15 @@ class IngestionService:
     # admits, so a 400-file import costs a few count queries, not one per file.
     QUOTA_RECOUNT_SECONDS = 300.0
 
-    def admission(self, project_id: str, source_type: str, title: str, content: str) -> Decision:
+    def admission(
+        self,
+        project_id: str,
+        source_type: str,
+        title: str,
+        content: str,
+        *,
+        transcript: dict | None = None,
+    ) -> Decision:
         """The admission gate's decision for one source, before anything is written.
 
         Callers that replace a stored version ask first, so a rejected update
@@ -435,6 +451,7 @@ class IngestionService:
             title,
             content,
             existing_chunks_in_workspace=self._workspace_chunk_count(project_id),
+            transcript=transcript,
         )
         return decision
 
