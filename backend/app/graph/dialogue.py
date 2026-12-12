@@ -8,12 +8,19 @@ import math
 import re
 from collections import Counter, defaultdict
 from dataclasses import dataclass
+from functools import lru_cache
 
 from app.retrieval.dialogue import WHEN_QUESTION_RE
 
 from .attributes import attribute_keys, attributes, requested_attributes
 
 _WORDS = re.compile(r"[^\W\d_][\w'-]*", re.UNICODE)
+_LIST = re.compile(
+    r"\b(?:list|how many|which|what (?!is |was |does |has )(?:\w+ ){0,2}\w{3,}s"
+    r"|where (?:has|have))\b",
+    re.I,
+)
+_FIRST_PERSON = re.compile(r"\b(?:I|my|we|our)\b", re.I)
 _INFERENCE = {"would", "might", "likely", "probably"}
 _SELF_REPORT = re.compile(
     r"\b(?:I (?:love|like|prefer|enjoy|want|plan|hope|hate|dislike|usually|often)"
@@ -50,9 +57,12 @@ class Turn:
     facets: set[str]
     self_report: bool
     grounded: bool
+    message: str
 
 
 def _turns(records: list[dict], requested: set[str], inference: bool, temporal: bool):
+    # Repeated words are common across turns. Keep normalization local to this request.
+    key = lru_cache(maxsize=2048)(_key)
     for record in records:
         raw = record.get("metadata_json") or {}
         if isinstance(raw, str):
@@ -69,7 +79,7 @@ def _turns(records: list[dict], requested: set[str], inference: bool, temporal: 
             if not sep or not name:
                 continue
             words = _WORDS.findall(message)
-            terms = {_key(word) for word in words if len(word) > 2}
+            terms = {key(word) for word in words if len(word) > 2}
             mentions = {word.casefold() for word in words if word.istitle() and len(word) > 2}
             yield Turn(
                 record["id"],
@@ -80,6 +90,7 @@ def _turns(records: list[dict], requested: set[str], inference: bool, temporal: 
                 attributes(words) & requested if requested else set(),
                 inference and bool(_SELF_REPORT.search(message)),
                 temporal and bool(_GROUNDED.search(message)),
+                message,
             )
 
 
@@ -99,9 +110,14 @@ def dialogue_links(records: list[dict], query: str) -> tuple[dict[str, float], l
     addressed = {name for name in speakers if re.search(rf"\b{re.escape(name)}\b", query, re.I)}
     # A personal preference cannot be attributed to a group.
     personal = inference and len(addressed) == 1
+    # Only expand a list when we can tie examples to both a speaker and
+    # a requested attribute. A plural noun alone is too ambiguous.
+    listing = bool(addressed and requested and _LIST.search(query))
     topics = {_key(word) for word in words - _STOP - speakers if len(word) > 2}
     if personal:
         topics -= _INFERENCE
+    if listing:
+        topics -= {"many", "list", "kind", "type"}
     if not topics and not personal:
         return {}, []
     counts = Counter(term for turn in turns for term in turn.terms & topics)
@@ -129,8 +145,21 @@ def dialogue_links(records: list[dict], query: str) -> tuple[dict[str, float], l
         # A date only supports the matching turn, never the entire chunk
         # or another session reached through a name in that turn.
         dated = turn.grounded and bool(matches) and (not addressed or turn.speaker in addressed)
-        scores[turn.chunk] = max(scores[turn.chunk], score * 1.5 if dated else score)
+        # For lists, prefer the speaker's own examples across sessions over
+        # a question or an aside. The boost should not spread to other people.
+        if listing and turn.message.endswith("?") and not re.search(r"[.!]\s", turn.message):
+            continue
+        example = (
+            listing
+            and turn.facets
+            and turn.speaker in addressed
+            and _FIRST_PERSON.search(turn.message)
+        )
+        scores[turn.chunk] = max(scores[turn.chunk], score * 1.5 if dated or example else score)
         for name in sorted(turn.mentions - words):
+            # Addressing a participant would link nearly every session.
+            if listing and name in speakers:
+                continue
             if name not in links or score > links[name][1]:
                 links[name] = turn, score
     pivots = sorted(
