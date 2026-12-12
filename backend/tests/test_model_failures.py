@@ -74,3 +74,43 @@ def test_a_reply_that_is_not_json_is_logged(monkeypatch, caplog):
     with caplog.at_level(logging.WARNING, logger="app.llm.providers"):
         assert providers.generate_grounded_json("Where?") is None
     assert "not JSON" in caplog.text and "Paris" not in caplog.text
+
+
+def _stream(monkeypatch, *outcomes):
+    calls = []
+
+    def fake(provider, prompt, on_text, on_reasoning, seconds):
+        calls.append(prompt)
+        outcome = outcomes[len(calls) - 1]
+        if isinstance(outcome, tuple):
+            on_text(outcome[0])
+            raise outcome[1]
+        if isinstance(outcome, Exception):
+            raise outcome
+        on_text(outcome)
+        return outcome, provider
+
+    monkeypatch.setattr(providers, "_stream_text", fake)
+    return calls
+
+
+def test_a_stream_that_fails_before_any_words_is_retried(monkeypatch, caplog):
+    calls = _stream(monkeypatch, _status(429), "Paris")
+    shown = []
+    with caplog.at_level(logging.WARNING, logger="app.llm.providers"):
+        result = providers.stream_text("Where?", on_text=shown.append)
+    assert result == ("Paris", PROVIDER)
+    assert shown == ["Paris"] and len(calls) == 2
+    assert "status=429" in caplog.text and "retrying once" in caplog.text
+
+
+def test_a_stream_that_failed_mid_answer_is_not_repeated(monkeypatch, caplog):
+    calls = _stream(monkeypatch, ("Par", httpx.ReadError("cut")), "Paris")
+    shown = []
+    with (
+        caplog.at_level(logging.WARNING, logger="app.llm.providers"),
+        pytest.raises(httpx.ReadError),
+    ):
+        providers.stream_text("Where?", on_text=shown.append)
+    assert shown == ["Par"] and len(calls) == 1
+    assert "ReadError" in caplog.text and "retrying" not in caplog.text

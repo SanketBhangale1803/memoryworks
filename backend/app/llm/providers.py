@@ -389,8 +389,50 @@ def stream_text(
     provider = configured_model(provider_id)
     if not provider:
         return None
-    with llm_slot() as seconds:
-        return _stream_text(provider, prompt, on_text, on_reasoning, min(deadline_seconds, seconds))
+    shown = False
+
+    def text(piece: str) -> None:
+        nonlocal shown
+        shown = True
+        on_text(piece)
+
+    def reasoning(piece: str) -> None:
+        nonlocal shown
+        shown = True
+        if on_reasoning:
+            on_reasoning(piece)
+
+    for attempt in (1, 2):
+        try:
+            with llm_slot() as seconds:
+                return _stream_text(
+                    provider,
+                    prompt,
+                    text,
+                    reasoning if on_reasoning else None,
+                    min(deadline_seconds, seconds),
+                )
+        except (httpx.HTTPStatusError, httpx.TransportError, TimeoutError, LLMUnavailable) as exc:
+            # Once words are on screen a second attempt would repeat them, so
+            # only a call that failed before showing anything is tried again.
+            status = exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else None
+            retry = (
+                attempt == 1
+                and not shown
+                and isinstance(exc, httpx.HTTPError)
+                and (status is None or status in _RETRYABLE_STATUS)
+            )
+            logger.warning(
+                "Streamed model call failed: provider=%s model=%s status=%s error=%s%s",
+                provider.id,
+                provider.model,
+                status,
+                type(exc).__name__,
+                " (retrying once)" if retry else "",
+            )
+            if not retry:
+                raise
+    raise AssertionError("unreachable")
 
 
 def _stream_text(
