@@ -277,6 +277,11 @@ def test_slack_refresh_deduplicates_legacy_items_and_then_becomes_incremental(gr
     assert unchanged["knowledge_items_created"] == 0
     assert unchanged["knowledge_chunks_created"] == 0
     assert unchanged["sources_unchanged"] == 1
+    title = row(
+        "SELECT source_title FROM knowledge_items WHERE project_id=? AND source_id=?",
+        (project_id, source_id),
+    )
+    assert title["source_title"] == "#operations at 5 April 2024 19:34 UTC"
 
 
 def test_assertion_owner_suggestion_and_bulk_review(graph):

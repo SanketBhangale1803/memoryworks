@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from datetime import UTC, datetime
 from typing import Any
 
 from app.connectors.slack import SlackConnector
@@ -67,7 +68,7 @@ class SlackIngestor:
             result = self.ingestion.ingest_item(
                 project_id,
                 "slack",
-                f"#{channel_name} at {ts}",
+                f"#{channel_name} at {_readable_ts(ts)}",
                 text,
                 url,
                 source_id,
@@ -93,3 +94,16 @@ class SlackIngestor:
             "sources_unchanged": unchanged,
             "status": "success",
         }
+
+
+def _readable_ts(ts: str) -> str:
+    """Slack's "1702345123.000400" as a date people (and answers) can read.
+
+    The title is part of what retrieval indexes and what an answer cites, so a
+    question about "last Tuesday's deploy thread" needs the day, not an epoch.
+    """
+    try:
+        moment = datetime.fromtimestamp(float(ts), tz=UTC)
+    except (TypeError, ValueError, OverflowError, OSError):
+        return str(ts)
+    return f"{moment.day} {moment:%B %Y %H:%M} UTC"
