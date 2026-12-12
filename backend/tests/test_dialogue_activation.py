@@ -2,6 +2,7 @@ import json
 
 from app.core.config import settings
 from app.graph import activation
+from app.graph.attributes import transcript_keys
 from app.graph.dialogue import dialogue_links
 from app.hcag_adapter import HCAGAdapter
 from app.ingestion import IngestionService
@@ -29,6 +30,23 @@ def test_named_speaker_and_cross_session_entity_outweigh_a_name_alone():
     assert scores["chunk-one"] > scores["chunk-five"]
     assert scores["chunk-two"] > 0 and scores["chunk-three"] > 0
     assert not scores.get("chunk-four")
+
+
+def test_category_expansion_is_directional_and_scoped_to_the_speaker():
+    records = [
+        chunk("one", "Ari", "I take pottery classes."),
+        chunk("two", "Ari", "I play the guitar."),
+        chunk("three", "Kai", "I play the flute."),
+    ]
+    assert "speaker:ari:hobby" in transcript_keys(records[0]["text"])
+    scores, keys = dialogue_links(records, "What are Ari's hobbies?")
+    assert set(scores) == {"chunk-one"}
+    assert "speaker:ari:hobby" in keys
+    scores, keys = dialogue_links(records, "Which instruments does Ari play?")
+    assert scores["chunk-two"] > scores["chunk-three"]
+    assert "speaker:ari:instrument" in keys
+    scores, _ = dialogue_links(records, "Who owns a guitar?")
+    assert set(scores) == {"chunk-two"}
 
 
 def test_entity_expansion_is_one_bounded_hop_and_does_not_mutate_cached_turns(monkeypatch):
