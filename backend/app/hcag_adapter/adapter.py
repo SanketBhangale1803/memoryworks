@@ -410,10 +410,11 @@ class HCAGAdapter:
         # Speakers recur in every session. A speaker match alone is poor
         # evidence when a turn or linked event also matches the topic.
         if ranked and all(item.metadata.get("dia_ids") for item in ranked):
+            components = [item.metadata.get("score_components", {}) for item in ranked]
             strengths = [
-                item.metadata.get("score_components", {}).get("dialogue", 0) for item in ranked
+                max(c.get("dialogue", 0), c.get("semantic_support", 0)) for c in components
             ]
-            threshold = max(strengths) / 3
+            threshold = max(c.get("dialogue", 0) for c in components) / 3
             return [
                 item
                 for item, strength in zip(ranked, strengths, strict=True)
