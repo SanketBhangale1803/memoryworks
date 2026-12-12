@@ -19,7 +19,7 @@ from __future__ import annotations
 import logging
 import threading
 import time
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
@@ -35,6 +35,32 @@ SOURCE_LIMIT = 60
 NEIGHBOUR_LIMIT = 10
 RECALL_LIMIT = 50
 PROJECT_WINDOW = "company_memory.project_memory"
+MAX_QUERY_TERMS = 16
+
+
+def bounded_query(query: str) -> str:
+    """Keep the opening intent and technical anchors within the lane's IDF budget."""
+    from .graph_ranker import STOP, TOKEN_RE
+
+    words: dict[str, str] = {}
+    counts: Counter[str] = Counter()
+    for word in TOKEN_RE.findall(query):
+        key = word.lower()
+        if key not in STOP:
+            counts[key] += 1
+            words.setdefault(key, word)
+    if len(counts) <= MAX_QUERY_TERMS and len(query) <= 800:
+        return query
+
+    anchors = [
+        key
+        for key, word in words.items()
+        if any(c in word.strip(".-") for c in "_.-") or any(c.isupper() for c in word[1:])
+    ]
+    frequent = [key for key, _ in counts.most_common(MAX_QUERY_TERMS)]
+    priority = dict.fromkeys([*list(words)[:6], *anchors, *frequent])
+    selected = set(list(priority)[:MAX_QUERY_TERMS])
+    return " ".join(word for key, word in words.items() if key in selected)[:800]
 
 
 @dataclass

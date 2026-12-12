@@ -125,7 +125,7 @@ _RID_RE = re.compile(r"#\d+:\d+")
 # ArcadeDB 26.5.1 errors from a stale activation lookup index. On 2026-12-10
 # every chunk delete in production failed with NegativeArraySizeException until
 # the boolean-key embedding index was rebuilt.
-# Projects whose chunks were deleted since the last index drift check.
+# Projects whose chunks or items were deleted since the last index drift check.
 _DRIFT_SUSPECTS: set[str] = set()
 _STALE_INDEX_ERRORS = ("NegativeArraySizeException", "BufferUnderflowException")
 _DIMENSION_MISMATCH = re.compile(r"does not match index dimension (\d+)")
@@ -445,10 +445,7 @@ class ArcadeDBGraphStore(GraphStore):
                 "DELETE FROM KnowledgeChunk WHERE project_id=:project_id AND source_type=:source_type",
                 {"project_id": project_id, "source_type": source_type},
             )
-            self.client.command(
-                "DELETE FROM KnowledgeItem WHERE project_id=:project_id AND source_type=:source_type",
-                {"project_id": project_id, "source_type": source_type},
-            )
+            self._delete_knowledge_items(project_id, source_type=source_type)
         for vertex_type in ("File", "Issue", "PullRequest", "Commit"):
             self.client.command(
                 f"DELETE FROM {vertex_type} WHERE project_id=:project_id",
@@ -492,30 +489,9 @@ class ArcadeDBGraphStore(GraphStore):
         self, project_id: str, source_id: str, source_type: str = ""
     ) -> int:
         """Remove a source from search now; free a large source's chunks in the background."""
-        items = self.client.query(
-            "SELECT id FROM KnowledgeItem WHERE project_id=:project_id AND source_id=:source_id",
-            {"project_id": project_id, "source_id": source_id},
-        )
-        for item in items:
-            params = {"project_id": project_id, "item_id": item["id"]}
-            counted = self.client.query(
-                "SELECT count(*) AS n FROM KnowledgeChunk "
-                "WHERE project_id=:project_id AND item_id=:item_id",
-                params,
-            )
-            chunks = int((counted[0] if counted else {}).get("n") or 0)
-            if chunks <= self.INLINE_DELETE_CHUNKS:
-                # Delete by checked RID, never by an indexed WHERE: see _owned_chunk_rids.
-                rids = self._owned_chunk_rids(project_id, item["id"], self.INLINE_DELETE_CHUNKS)
-                if rids:
-                    self._delete_repairing_indexes(f"DELETE FROM [{','.join(rids)}]")
-                    _DRIFT_SUSPECTS.add(project_id)
-            else:
-                _queue_chunk_delete(project_id, item["id"], source_id, chunks)
-        self.client.command(
-            "DELETE FROM KnowledgeItem WHERE project_id=:project_id AND source_id=:source_id",
-            {"project_id": project_id, "source_id": source_id},
-        )
+        if source_id is None:
+            raise ValueError("Source deletion requires a source ID")
+        deleted = self._delete_knowledge_items(project_id, source_id=source_id)
         vertex_type = {
             "repo_file": "File",
             "github_issue": "Issue",
@@ -525,12 +501,73 @@ class ArcadeDBGraphStore(GraphStore):
             f"DELETE FROM {vertex_type} WHERE project_id=:project_id AND id=:source_id",
             {"project_id": project_id, "source_id": source_id},
         )
-        return len(items)
+        return deleted
+
+    def _delete_knowledge_items(
+        self, project_id: str, *, source_id: str | None = None, source_type: str | None = None
+    ) -> int:
+        """Check each record before deleting it or scheduling any of its chunks."""
+        filters = {"project_id": project_id}
+        if source_id is not None:
+            filters["source_id"] = source_id
+        if source_type is not None:
+            filters["source_type"] = source_type
+        where = " AND ".join(f"{field}=:{field}" for field in filters)
+        after = ""
+        deleted = 0
+        while True:
+            rows = self.client.query(
+                "SELECT @rid AS rid, id, project_id, source_id, source_type FROM KnowledgeItem "
+                f"WHERE {after}{where} ORDER BY @rid LIMIT :limit",
+                {**filters, "limit": self.BATCH_SIZE},
+            )
+            owned = {}
+            for row in rows:
+                rid = str(row.get("rid", ""))
+                if not _RID_RE.fullmatch(rid):
+                    raise ArcadeDBError("unexpected record id in item delete batch")
+                if all(row.get(field) == value for field, value in filters.items()):
+                    owned[rid] = row["id"]
+            if len(owned) < len(rows):
+                _DRIFT_SUSPECTS.add(project_id)
+                logger.error(
+                    "Skipped %d mismatched or duplicate items for %s",
+                    len(rows) - len(owned),
+                    project_id,
+                )
+            if source_id is not None:
+                for item_id in owned.values():
+                    self._remove_item_chunks(project_id, item_id, source_id)
+            if owned:
+                self._delete_repairing_indexes(f"DELETE FROM [{','.join(owned)}]")
+                _DRIFT_SUSPECTS.add(project_id)
+                deleted += len(owned)
+            if len(rows) < self.BATCH_SIZE:
+                return deleted
+            after = f"@rid>{rows[-1]['rid']} AND "
+
+    def _remove_item_chunks(self, project_id: str, item_id: str, source_id: str) -> None:
+        counted = self.client.query(
+            "SELECT count(*) AS n FROM KnowledgeChunk "
+            "WHERE project_id=:project_id AND item_id=:item_id",
+            {"project_id": project_id, "item_id": item_id},
+        )
+        chunks = int((counted[0] if counted else {}).get("n") or 0)
+        if chunks > self.INLINE_DELETE_CHUNKS:
+            _queue_chunk_delete(project_id, item_id, source_id, chunks)
+            return
+        rids = self._owned_chunk_rids(project_id, item_id, self.INLINE_DELETE_CHUNKS)
+        if rids:
+            self._delete_repairing_indexes(f"DELETE FROM [{','.join(rids)}]")
+            _DRIFT_SUSPECTS.add(project_id)
 
     def delete_project_nodes(self, project_id: str, node_types: list[str]) -> int:
         deleted = 0
         for node_type in node_types:
             if node_type not in VERTEX_TYPES or node_type == "Project":
+                continue
+            if node_type == "KnowledgeItem":
+                deleted += self._delete_knowledge_items(project_id)
                 continue
             records = self.client.query(
                 f"SELECT count(*) AS count FROM {node_type} WHERE project_id=:project_id",
@@ -1405,7 +1442,7 @@ class ArcadeDBGraphStore(GraphStore):
         logger.info("ArcadeDB activation indexes rebuilt")
 
     def _delete_repairing_indexes(self, command: str, params: dict | None = None) -> None:
-        """Run a chunk delete; on a stale-index error, rebuild the indexes and retry once."""
+        """Run a RID delete; on a stale-index error, rebuild the indexes and retry once."""
         try:
             self.client.command(command, params)
         except ArcadeDBError as exc:
@@ -1413,7 +1450,7 @@ class ArcadeDBGraphStore(GraphStore):
                 marker in str(exc) for marker in _STALE_INDEX_ERRORS
             ):
                 raise
-            logger.warning("ArcadeDB chunk delete hit a stale index; rebuilding: %s", exc)
+            logger.warning("ArcadeDB RID delete hit a stale index; rebuilding: %s", exc)
             self._rebuild_activation_indexes()
             self.client.command(command, params)
 

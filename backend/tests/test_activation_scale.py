@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+import time
 from collections import Counter
 
 import pytest
@@ -22,6 +23,7 @@ from app.memory.brain import CompanyBrainService
 from app.memory.company import CompanyMemoryService
 from app.retrieval import RetrievalService
 from app.retrieval.semantic import get_semantic_provider
+from app.swarm import ContextActivationSwarm
 
 PROJECT = "sap-ai-prs-scale"
 QUERY = "Why does ledger_service retry timed out requests?"
@@ -214,6 +216,47 @@ def test_ask_reads_under_budget_and_has_evidence(scale_store):
     assert leaves <= client.reads["leaves"] <= 2 * leaves
     assert client.reads["edges"] > 0
     client.assert_row_budget("ask")
+
+
+def test_long_objective_completes_all_lanes_within_budget(scale_store, monkeypatch):
+    _, hcag, client = scale_store
+    checks = "retry latency timeout ownership deployment incident rollback policy audit".split()
+    tasks = [
+        f"Review {checks[number % len(checks)]} for component{number} before release{number}."
+        for number in range(49)
+    ]
+    objective = " ".join([*tasks, "Explain why ledger_service retries timed-out requests."])
+    assert len(objective.split()) == 300
+    route = hcag.route_query(PROJECT, objective, persist=False)
+    original = client.query
+    scored_terms = []
+
+    def delayed_query(sql, params=None, language="sql"):
+        time.sleep(0.04)
+        if "ORDER BY score DESC" in sql:
+            scored_terms.append(params["terms"])
+        return original(sql, params, language)
+
+    monkeypatch.setattr(client, "query", delayed_query)
+    monkeypatch.setattr(
+        "app.graph.graph_ranker.get_reranker",
+        lambda: pytest.fail("long objective invoked the cross-encoder"),
+    )
+    reports = ContextActivationSwarm(hcag).collect_project(
+        PROJECT, objective, route, allowed_team_ids=None, job_timeout_seconds=10
+    )
+    print([(r.agent, r.status, r.latency_ms) for r in reports], client.reads["counts"])
+    assert {r.agent for r in reports} == {
+        "sensory_activation",
+        "graph_forager",
+        "current_truth_historian",
+    }
+    assert all(r.status == "complete" and r.latency_ms < 10_000 for r in reports)
+    assert all(r.candidates for r in reports if r.agent != "current_truth_historian")
+    assert len(scored_terms) == 2
+    assert all("ledger_service" in terms and len(terms) <= 16 for terms in scored_terms)
+    assert client.reads["counts"] <= 3 * (1 + 16)
+    client.assert_row_budget("long objective")
 
 
 def test_project_briefing_reads_under_budget_and_cites_memory(scale_store, monkeypatch):
