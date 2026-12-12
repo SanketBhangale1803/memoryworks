@@ -70,3 +70,74 @@ def test_missing_or_misaligned_transcript_does_not_invent_attribution():
         == source_chunks(text, {"date_time": "Monday", "dia_ids": ["x"]})
         == chunk_document(text)
     )
+
+
+PASTED = """# Weekly sync
+
+## 8 May 2023
+Caroline: I went to a support group yesterday and it was powerful.
+Melanie: That's great! What happened there?
+Caroline: People shared their stories. I felt very supported.
+Melanie: I'm reading Charlotte's Web to my kids this week.
+
+## 25 May 2023
+Melanie: I ran a charity race for mental health last Saturday.
+Caroline: That's awesome, Mel! How long was it?
+Melanie: It was a 5K and I finished in under thirty minutes.
+"""
+
+
+def test_pasted_transcript_is_detected_without_metadata():
+    chunks = source_chunks(PASTED)
+
+    assert [chunk.metadata["session_date_time"] for chunk in chunks] == [
+        "8 May 2023",
+        "25 May 2023",
+    ]
+    first, second = chunks
+    assert first.text.splitlines()[0] == "8 May 2023"
+    assert "yesterday (7 May 2023)" in first.text
+    assert "last Saturday (20 May 2023)" in second.text
+    assert first.metadata["speakers"] == ["Caroline", "Melanie"]
+    # Turn ids and citations point at the uploaded document's own lines.
+    lines = PASTED.splitlines()
+    assert first.metadata["dia_ids"] == ["L4", "L5", "L6", "L7"]
+    assert lines[first.line_start - 1].startswith("Caroline: I went")
+    assert lines[second.line_end - 1].startswith("Melanie: It was a 5K")
+
+
+def test_config_and_prose_with_labels_stay_documents():
+    config = """Release 2023-05-08
+Name: Payments Gateway
+Owner: Platform Team
+Region: Frankfurt Central
+Tier: Gold Critical
+"""
+    prose = """Launch notes, 8 May 2023
+
+The gateway moved to the new cluster after the April incident review.
+Note: Rollbacks need a second approver from the platform team.
+We kept the old cluster warm for a week before removing it.
+Warning: The legacy endpoint stays read-only until June.
+Most teams finished the migration within two days of the announcement.
+"""
+    changelog = """## 2023-05-08
+Added: Export button on the reports page.
+Fixed: Crash when the session expired during upload.
+Added: Dark mode for the settings screen.
+Fixed: Wrong totals in the monthly summary.
+"""
+    assert source_chunks(config) == chunk_document(config)
+    assert source_chunks(prose) == chunk_document(prose)
+    assert source_chunks(changelog) == chunk_document(changelog)
+
+
+def test_detected_transcript_is_indexed_turn_by_turn(graph):
+    service = IngestionService(graph, HCAGAdapter(graph))
+    project = service.create_project("Pasted notes")
+    service.ingest_item(project, "document", "Weekly sync", PASTED)
+
+    chunks = graph.list_nodes(project, "KnowledgeChunk")
+    metas = [json.loads(chunk["metadata_json"]) for chunk in chunks]
+    assert sorted(meta["session_date_time"] for meta in metas) == ["25 May 2023", "8 May 2023"]
+    assert all(meta["dia_ids"] for meta in metas)
