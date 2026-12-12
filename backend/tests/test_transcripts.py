@@ -156,3 +156,30 @@ def test_detected_transcript_is_indexed_turn_by_turn(graph):
     metas = [json.loads(chunk["metadata_json"]) for chunk in chunks]
     assert sorted(meta["session_date_time"] for meta in metas) == ["25 May 2023", "8 May 2023"]
     assert all(meta["dia_ids"] for meta in metas)
+
+
+def test_session_tail_retains_exchange_within_one_bounded_window():
+    stamp = "2025-07-13"
+    turns = [f"{name}: Record {i} " + "detail " * 48 for i, name in enumerate(["Ali", "Max"] * 5)]
+    ids = [f"note-{i}" for i in range(len(turns))]
+    chunks = source_chunks("\n".join([stamp, *turns]), {"date_time": stamp, "dia_ids": ids})
+    assert len(chunks) == 2
+    last = chunks[-1]
+    assert last.token_count <= 480
+    assert last.line_start < chunks[0].line_end - 1
+    assert last.text.splitlines() == [stamp, *(t.strip() for t in turns[last.line_start - 2 :])]
+    assert last.metadata["dia_ids"] == ids[last.line_start - 2 :]
+    assert last.line_end == len(turns) + 1
+
+
+def test_tail_context_does_not_cross_session_boundary():
+    sessions = [
+        "\n".join(
+            [stamp, *(f"{speaker}: {word} " + "detail " * 50 for speaker in ["Ali", "Max"] * 5)]
+        )
+        for stamp, word in (("2025-07-13", "old"), ("2025-07-16", "new"))
+    ]
+    chunks = source_chunks("\n".join(sessions))
+    assert len(chunks) == 4
+    assert all("old" not in c.text and c.line_start >= 13 for c in chunks[2:])
+    assert chunks[-1].metadata["dia_ids"][-1] == "L22"
