@@ -135,19 +135,30 @@ def _chunk_turns(
         (speaker, ground_dates(message, session), number) for speaker, message, number in raw_turns
     ]
     chunks: list[DocumentChunk] = []
-    start = 0
-    while start < len(turns):
-        end = start
-        size = _token_count(stamp)
-        while end < len(turns):
-            speaker, message, _ = turns[end]
-            cost = _token_count(f"{speaker}: {message}") + 1
-            if end > start and size + cost > CHUNK_TOKENS:
-                break
-            size += cost
+    costs = [_token_count(f"{speaker}: {message}") + 1 for speaker, message, _ in turns]
+    header = _token_count(stamp)
+    covered = 0
+    while covered < len(turns):
+        # Keep the preceding exchange for references across a chunk boundary.
+        # Reserve the first unread turn so even oversized messages make progress.
+        start = covered
+        size = header + costs[covered]
+        end = covered + 1
+        if (
+            end < len(turns)
+            and turns[covered][1].endswith("?")
+            and size + costs[end] <= CHUNK_TOKENS
+        ):
+            size += costs[end]
+            end += 1
+        while start > max(0, covered - 2) and size + costs[start - 1] <= CHUNK_TOKENS:
+            start -= 1
+            size += costs[start]
+        while end < len(turns) and size + costs[end] <= CHUNK_TOKENS:
+            size += costs[end]
             end += 1
         # Keep a question with its reply when the boundary falls between them.
-        if end < len(turns) and end - start > 1 and turns[end - 1][1].endswith("?"):
+        if end < len(turns) and end - covered > 1 and turns[end - 1][1].endswith("?"):
             end -= 1
         group = turns[start:end]
         speakers = list(dict.fromkeys(speaker for speaker, _, _ in group))
@@ -166,5 +177,5 @@ def _chunk_turns(
                 },
             )
         )
-        start = end
+        covered = end
     return chunks

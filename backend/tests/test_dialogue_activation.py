@@ -2,6 +2,7 @@ import json
 
 from app.core.config import settings
 from app.graph import activation
+from app.graph.attributes import transcript_keys
 from app.graph.dialogue import dialogue_links
 from app.hcag_adapter import HCAGAdapter
 from app.ingestion import IngestionService
@@ -29,6 +30,84 @@ def test_named_speaker_and_cross_session_entity_outweigh_a_name_alone():
     assert scores["chunk-one"] > scores["chunk-five"]
     assert scores["chunk-two"] > 0 and scores["chunk-three"] > 0
     assert not scores.get("chunk-four")
+
+
+def test_category_expansion_is_directional_and_scoped_to_the_speaker():
+    records = [
+        chunk("one", "Ari", "I take pottery classes."),
+        chunk("two", "Ari", "I play the guitar."),
+        chunk("three", "Kai", "I play the flute."),
+    ]
+    assert "speaker:ari:hobby" in transcript_keys(records[0]["text"])
+    scores, keys = dialogue_links(records, "What are Ari's hobbies?")
+    assert set(scores) == {"chunk-one"}
+    assert "speaker:ari:hobby" in keys
+    scores, keys = dialogue_links(records, "Which instruments does Ari play?")
+    assert scores["chunk-two"] > scores["chunk-three"]
+    assert "speaker:ari:instrument" in keys
+    scores, _ = dialogue_links(records, "Who owns a guitar?")
+    assert set(scores) == {"chunk-two"}
+
+
+def test_repeated_entity_survives_pivot_cap_across_dates_in_one_upload():
+    seed = chunk("first", "Jo", "My mentor met Ari, Ben, Cal and Zoe.")
+    linked = chunk("next", "Zoe", "I lead the robotics workshop.")
+    linked["item_id"] = seed["item_id"]
+    linked["metadata_json"] = linked["metadata_json"].replace("2024-01-01", "2024-01-02")
+    linked["text"] = linked["text"].replace("2024-01-01", "2024-01-02")
+    scores, keys = dialogue_links([seed, linked], "Who did Jo's mentor meet?")
+    assert len(keys) <= 3 and "zoe" in keys
+    assert scores["chunk-first"] > scores["chunk-next"] > 0
+
+
+def test_recommendations_find_personal_experience_without_keyword_overlap():
+    records = [
+        chunk("first", "Jo", "I love playing the violin."),
+        chunk("other", "Sam", "I prefer playing the cello."),
+        chunk("last", "Jo", "I usually travel by bus."),
+    ]
+    scores, keys = dialogue_links(records, "Would Jo enjoy a guitar?")
+    assert scores["chunk-first"] > scores["chunk-other"]
+    assert scores["chunk-first"] > scores["chunk-last"]
+    assert "speaker:jo:instrument" in keys
+    scores, keys = dialogue_links(records, "What might Jo enjoy?")
+    assert set(scores) == {"chunk-first", "chunk-last"}
+    assert not keys
+    assert dialogue_links(records, "Does Jo own a guitar?") == ({}, [])
+    assert dialogue_links(records, "What might Jo and Sam enjoy?") == ({}, [])
+
+
+def test_only_matching_dated_turn_gets_a_temporal_boost():
+    records = [
+        chunk("plain", "Rae", "I passed the exam.\nRae: Snow fell yesterday (7 May 2023)."),
+        chunk("dated", "Rae", "I passed the exam yesterday (7 May 2023)."),
+        chunk("other", "Kai", "I passed the exam yesterday (7 May 2023)."),
+        chunk("unrelated", "Rae", "Snow fell yesterday (7 May 2023)."),
+    ]
+    scores, _ = dialogue_links(records, "When did Rae pass the exam?")
+    assert scores["chunk-dated"] > scores["chunk-plain"] > scores["chunk-other"]
+    assert "chunk-unrelated" not in scores
+    scores, _ = dialogue_links(records, "Did Rae pass the exam?")
+    assert scores["chunk-dated"] == scores["chunk-plain"]
+
+
+def test_when_query_ranks_the_grounded_event_first(graph, monkeypatch):
+    monkeypatch.setattr(settings, "hcag_activation", "on")
+    adapter = HCAGAdapter(graph)
+    service = IngestionService(graph, adapter)
+    project = service.create_project("Workshop")
+    for index, suffix in enumerate(["", " yesterday", " with friends"], start=1):
+        date = f"2024-01-0{index}"
+        service.ingest_item(
+            project,
+            "document",
+            date,
+            f"{date}\nJo: I finished the sculpture{suffix}.",
+            metadata={"transcript": {"date_time": date, "dia_ids": [str(index)]}},
+        )
+    hits = adapter.retrieve_context(project, "When did Jo finish the sculpture?")
+    assert hits[0].metadata["dia_ids"] == ["2"]
+    assert "yesterday (1 January 2024)" in hits[0].text
 
 
 def test_entity_expansion_is_one_bounded_hop_and_does_not_mutate_cached_turns(monkeypatch):

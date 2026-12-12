@@ -63,6 +63,21 @@ def test_keep_a_question_with_its_reply_at_a_chunk_boundary(graph):
     ]
 
 
+def test_neighboring_exchange_keeps_original_turn_ids_and_token_cap(graph):
+    turns = [f"Ari: Update {number} " + "note " * 50 for number in range(12)]
+    chunks = record(graph, turns)
+    first, second = (json.loads(chunk["metadata_json"]) for chunk in chunks)
+    assert first["dia_ids"][-2:] == second["dia_ids"][:2]
+    assert second["line_start"] == first["line_end"] - 1
+    assert second["line_end"] == len(turns) + 1
+    for chunk in chunks:
+        meta = json.loads(chunk["metadata_json"])
+        assert meta["token_count"] <= 480
+        assert chunk["text"].splitlines()[1:] == [
+            turn.strip() for turn in turns[meta["line_start"] - 2 : meta["line_end"] - 1]
+        ]
+
+
 def test_missing_or_misaligned_transcript_does_not_invent_attribution():
     text = "Monday\nRae: Hi\nAri: Hello"
     assert (
