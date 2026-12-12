@@ -2173,6 +2173,10 @@ def llm_answer(
                 result[action_field] = [
                     str(action).strip() for action in actions if str(action).strip()
                 ][:20]
+            if not _has_words(_CITATION_RE.sub("", result["answer"])):
+                # A reply that is only punctuation or citations (seen live: ":")
+                # is no answer; let the caller's fallback answer instead.
+                return None
             # The inline [S<n>] marks are the answer's claims of support; the
             # used_sources list is only a summary of them, and models often
             # leave it empty or write "S1". Reading the marks themselves keeps
@@ -2202,6 +2206,11 @@ def llm_answer(
 
 
 _CITATION_RE = re.compile(r"\[S(\d+)\]")
+
+
+def _has_words(text: str) -> bool:
+    """False for a reply with no letters or digits at all (": ", "[S1].")."""
+    return bool(re.search(r"[^\W_]", text))
 
 
 def stream_llm_answer(
@@ -2254,7 +2263,7 @@ def stream_llm_answer(
         return None
     text, provider = generated
     text = text.strip()
-    if not text:
+    if not _has_words(_CITATION_RE.sub("", text)):
         return None
     used = list(
         dict.fromkeys(

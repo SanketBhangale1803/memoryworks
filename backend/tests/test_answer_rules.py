@@ -69,3 +69,12 @@ def test_possessive_names_still_find_their_subject_in_the_evidence():
     assert evidence_names_subject(
         "What are Melanie's pets' names?", ["Melanie: My dog Oliver knocked over a plant."]
     )
+
+
+def test_a_reply_without_words_is_no_answer(monkeypatch):
+    def generate(prompt, provider):
+        return {"answer": ": [S1]", "used_sources": [1]}, SimpleNamespace(id="test")
+
+    monkeypatch.setattr(reasoner, "generate_grounded_json", generate)
+
+    assert reasoner.llm_answer("Who supports Caroline?", EVIDENCE) is None
