@@ -90,3 +90,47 @@ def test_retrieval_keeps_linked_session_and_drops_name_only_match(graph, monkeyp
         )
     hits = adapter.retrieve_context(project, "Where did Alex's mentor grow up?")
     assert [item.metadata["dia_ids"] for item in hits] == [["1"], ["2"]]
+
+
+def test_attribute_queries_connect_sessions_even_without_the_category_word(graph, monkeypatch):
+    monkeypatch.setattr(settings, "hcag_activation", "on")
+    adapter = HCAGAdapter(graph)
+    service = IngestionService(graph, adapter)
+    project = service.create_project("Household notes")
+    turns = [
+        "Ada: My dog Pippin needs another walk.",
+        "Ada: I adopted a cat called Rosie.",
+        "Ada: My parrot likes to sing.",
+        "Rin: My hamster is sleeping.",
+        "Ada: I enrolled in a counseling program.",
+        "Ada: We ordered a laptop and a monitor.",
+        *(f"Rin: The dog in room {number} went outside." for number in range(10)),
+    ]
+    for index, turn in enumerate(turns, start=1):
+        date = f"2025-02-{index:02d}"
+        service.ingest_item(
+            project,
+            "document",
+            date,
+            f"{date}\n{turn}",
+            metadata={"transcript": {"date_time": date, "dia_ids": [str(index)]}},
+        )
+    hits = adapter.retrieve_context(project, "How many pets does Ada have?")
+    assert {item.metadata["dia_ids"][0] for item in hits[:3]} == {"1", "2", "3"}
+    assert all("pet" not in item.text for item in hits)
+    career = adapter.retrieve_context(project, "What is Ada's career path?")
+    assert "counseling program" in career[0].text
+    equipment = adapter.retrieve_context(project, "What equipment did Ada order?")
+    assert "laptop" in equipment[0].text
+    chunks = graph.list_nodes(project, "KnowledgeChunk")
+    assert "speaker:ada:pet" in chunks[0]["search_terms"]
+    assert "speaker:ada:pet" not in chunks[3]["search_terms"]
+
+    # Force a saturated first pass and remove vector recall. The indexed
+    # speaker/attribute probe must recover the other sessions on its own.
+    monkeypatch.setattr(activation, "SOURCE_LIMIT", 1)
+    monkeypatch.setattr(graph, "nearest_chunks", lambda *args, **kwargs: [])
+    candidates, trace = activation.activate(graph, project, "How many pets does Ada have?")
+    assert trace.widened
+    assert len(trace.neighbours) <= activation.NEIGHBOUR_LIMIT
+    assert {chunk["id"] for chunk in chunks[:3]} <= {c["id"] for c in candidates}

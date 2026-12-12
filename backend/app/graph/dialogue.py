@@ -9,6 +9,8 @@ import re
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 
+from .attributes import attribute_keys, attributes, requested_attributes
+
 _WORDS = re.compile(r"[^\W\d_][\w'-]*", re.UNICODE)
 _CALENDAR = {name.casefold() for name in (*calendar.month_name, *calendar.day_name)}
 _STOP = frozenset(
@@ -33,9 +35,10 @@ class Turn:
     speaker: str
     terms: set[str]
     mentions: set[str]
+    facets: set[str]
 
 
-def _turns(records: list[dict]):
+def _turns(records: list[dict], requested: set[str]):
     for record in records:
         raw = record.get("metadata_json") or {}
         if isinstance(raw, str):
@@ -60,30 +63,36 @@ def _turns(records: list[dict]):
                 name.casefold(),
                 terms,
                 mentions - _STOP - _CALENDAR,
+                attributes(words) & requested if requested else set(),
             )
 
 
 def dialogue_links(records: list[dict], query: str) -> tuple[dict[str, float], list[str]]:
     """Prefer evidence from the named speaker and propagate one hop via rare names."""
-    turns = list(_turns(records))
+    words = {word.casefold().removesuffix("'s") for word in _WORDS.findall(query)}
+    requested = requested_attributes(words)
+    turns = list(_turns(records, requested))
     if not turns:
         return {}, []
     speakers = {turn.speaker for turn in turns}
     addressed = {name for name in speakers if re.search(rf"\b{re.escape(name)}\b", query, re.I)}
-    words = {word.casefold().removesuffix("'s") for word in _WORDS.findall(query)}
     topics = {_key(word) for word in words - _STOP - speakers if len(word) > 2}
     if not topics:
         return {}, []
     counts = Counter(term for turn in turns for term in turn.terms & topics)
     weights = {term: math.log1p(len(turns) / count) for term, count in counts.items()}
+    facet_count = sum(bool(turn.facets) for turn in turns)
+    facet_weight = math.log1p(len(turns) / max(1, facet_count))
     frequency = Counter(name for turn in turns for name in turn.mentions)
     scores: dict[str, float] = defaultdict(float)
     links: dict[str, list[tuple[str, float]]] = defaultdict(list)
     for turn in turns:
         matches = turn.terms & topics
-        if not matches:
+        if not matches and not turn.facets:
             continue
         score = sum(weights[term] for term in matches)
+        if turn.facets:
+            score = max(score, facet_weight)
         if turn.speaker in addressed:
             score *= 1.8
         scores[turn.chunk] = max(scores[turn.chunk], score)
@@ -99,4 +108,5 @@ def dialogue_links(records: list[dict], query: str) -> tuple[dict[str, float], l
         for turn in turns:
             if turn.session != source and (name == turn.speaker or name in turn.mentions):
                 scores[turn.chunk] = max(scores[turn.chunk], strength * 0.7)
-    return dict(scores), pivots
+    keys = [key for name in sorted(addressed) for key in attribute_keys(name, requested)]
+    return dict(scores), (keys + pivots)[:3]

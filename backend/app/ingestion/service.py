@@ -10,6 +10,7 @@ from typing import Any
 from app.audit import AuditService
 from app.core.database import connect, new_id, row, rows, utcnow
 from app.governance import ScopeService
+from app.graph.attributes import transcript_keys
 from app.graph.base import GraphStore
 from app.hcag_adapter import HCAGAdapter
 from app.hcag_adapter.memory_dynamics import reinforce_memory
@@ -284,6 +285,8 @@ class IngestionService:
                     if value
                 )
                 retrieval_features = self.hcag.index_chunk(contextual_text)
+                if document_chunk.metadata.get("dia_ids"):
+                    retrieval_features["search_terms"].extend(transcript_keys(text))
                 memory = reinforce_memory(
                     project_id,
                     source_id,
