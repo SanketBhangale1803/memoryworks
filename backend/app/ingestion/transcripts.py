@@ -1,6 +1,7 @@
 """Dated, line-addressable dialogue. Each source line after the date is one turn."""
 
 from .extractors import DocumentChunk, _token_count, chunk_document
+from .relative_dates import ground_dates, session_date
 
 
 def source_chunks(content: str, transcript: dict | None = None) -> list[DocumentChunk]:
@@ -22,12 +23,13 @@ def source_chunks(content: str, transcript: dict | None = None) -> list[Document
         and len(ids) == len(lines) - 1
     ):
         return chunk_document(content)
+    session = session_date(stamp)
     turns = []
     for line in lines[1:]:
         speaker, split, message = line.partition(":")
         if not split or not speaker.strip():
             return chunk_document(content)
-        turns.append((speaker.strip(), message.strip()))
+        turns.append((speaker.strip(), ground_dates(message.strip(), session)))
     chunks = []
     for start in range(0, len(turns), 6):
         group = turns[start : start + 6]
