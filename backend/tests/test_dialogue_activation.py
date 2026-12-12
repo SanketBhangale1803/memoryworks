@@ -49,6 +49,17 @@ def test_category_expansion_is_directional_and_scoped_to_the_speaker():
     assert set(scores) == {"chunk-two"}
 
 
+def test_repeated_entity_survives_pivot_cap_across_dates_in_one_upload():
+    seed = chunk("first", "Jo", "My mentor met Ari, Ben, Cal and Zoe.")
+    linked = chunk("next", "Zoe", "I lead the robotics workshop.")
+    linked["item_id"] = seed["item_id"]
+    linked["metadata_json"] = linked["metadata_json"].replace("2024-01-01", "2024-01-02")
+    linked["text"] = linked["text"].replace("2024-01-01", "2024-01-02")
+    scores, keys = dialogue_links([seed, linked], "Who did Jo's mentor meet?")
+    assert len(keys) <= 3 and "zoe" in keys
+    assert scores["chunk-first"] > scores["chunk-next"] > 0
+
+
 def test_entity_expansion_is_one_bounded_hop_and_does_not_mutate_cached_turns(monkeypatch):
     seed = chunk("first", "Alex", "My mentor grew up in Bergen.")
     linked = chunk("next", "Jess", "We left Bergen for Madrid.")

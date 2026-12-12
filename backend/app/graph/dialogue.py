@@ -31,7 +31,7 @@ def _key(word: str) -> str:
 @dataclass
 class Turn:
     chunk: str
-    session: str
+    session: tuple[str, str]
     speaker: str
     terms: set[str]
     mentions: set[str]
@@ -59,7 +59,7 @@ def _turns(records: list[dict], requested: set[str]):
             mentions = {word.casefold() for word in words if word.istitle() and len(word) > 2}
             yield Turn(
                 record["id"],
-                record["item_id"],
+                (record["item_id"], str(raw["session_date_time"])),
                 name.casefold(),
                 terms,
                 mentions - _STOP - _CALENDAR,
@@ -85,7 +85,7 @@ def dialogue_links(records: list[dict], query: str) -> tuple[dict[str, float], l
     facet_weight = math.log1p(len(turns) / max(1, facet_count))
     frequency = Counter(name for turn in turns for name in turn.mentions)
     scores: dict[str, float] = defaultdict(float)
-    links: dict[str, list[tuple[str, float]]] = defaultdict(list)
+    links: dict[str, tuple[Turn, float]] = {}
     for turn in turns:
         matches = turn.terms & topics
         if not matches and not turn.facets:
@@ -97,16 +97,22 @@ def dialogue_links(records: list[dict], query: str) -> tuple[dict[str, float], l
             score *= 1.8
         scores[turn.chunk] = max(scores[turn.chunk], score)
         for name in sorted(turn.mentions - words):
-            links[name].append((turn.session, score))
+            if name not in links or score > links[name][1]:
+                links[name] = turn, score
     pivots = sorted(
         links,
-        key=lambda name: max(score for _, score in links[name]) / math.sqrt(frequency[name]),
+        key=lambda name: (
+            links[name][1] / math.sqrt(frequency[name]),
+            # Among equally strong names, prefer a speaker who can supply
+            # their own account in the second session.
+            name in speakers,
+        ),
         reverse=True,
     )[:3]
     for name in pivots:
-        source, strength = max(links[name], key=lambda pair: pair[1])
+        source, strength = links[name]
         for turn in turns:
-            if turn.session != source and (name == turn.speaker or name in turn.mentions):
+            if turn.session != source.session and (name == turn.speaker or name in turn.mentions):
                 scores[turn.chunk] = max(scores[turn.chunk], strength * 0.7)
     keys = [key for name in sorted(addressed) for key in attribute_keys(name, requested)]
     return dict(scores), (keys + pivots)[:3]
