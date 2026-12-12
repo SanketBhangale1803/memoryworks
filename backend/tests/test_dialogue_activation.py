@@ -77,6 +77,39 @@ def test_recommendations_find_personal_experience_without_keyword_overlap():
     assert dialogue_links(records, "What might Jo and Sam enjoy?") == ({}, [])
 
 
+def test_only_matching_dated_turn_gets_a_temporal_boost():
+    records = [
+        chunk("plain", "Rae", "I passed the exam.\nRae: Snow fell yesterday (7 May 2023)."),
+        chunk("dated", "Rae", "I passed the exam yesterday (7 May 2023)."),
+        chunk("other", "Kai", "I passed the exam yesterday (7 May 2023)."),
+        chunk("unrelated", "Rae", "Snow fell yesterday (7 May 2023)."),
+    ]
+    scores, _ = dialogue_links(records, "When did Rae pass the exam?")
+    assert scores["chunk-dated"] > scores["chunk-plain"] > scores["chunk-other"]
+    assert "chunk-unrelated" not in scores
+    scores, _ = dialogue_links(records, "Did Rae pass the exam?")
+    assert scores["chunk-dated"] == scores["chunk-plain"]
+
+
+def test_when_query_ranks_the_grounded_event_first(graph, monkeypatch):
+    monkeypatch.setattr(settings, "hcag_activation", "on")
+    adapter = HCAGAdapter(graph)
+    service = IngestionService(graph, adapter)
+    project = service.create_project("Workshop")
+    for index, suffix in enumerate(["", " yesterday", " with friends"], start=1):
+        date = f"2024-01-0{index}"
+        service.ingest_item(
+            project,
+            "document",
+            date,
+            f"{date}\nJo: I finished the sculpture{suffix}.",
+            metadata={"transcript": {"date_time": date, "dia_ids": [str(index)]}},
+        )
+    hits = adapter.retrieve_context(project, "When did Jo finish the sculpture?")
+    assert hits[0].metadata["dia_ids"] == ["2"]
+    assert "yesterday (1 January 2024)" in hits[0].text
+
+
 def test_entity_expansion_is_one_bounded_hop_and_does_not_mutate_cached_turns(monkeypatch):
     seed = chunk("first", "Alex", "My mentor grew up in Bergen.")
     linked = chunk("next", "Jess", "We left Bergen for Madrid.")

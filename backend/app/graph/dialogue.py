@@ -9,6 +9,8 @@ import re
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 
+from app.retrieval.dialogue import WHEN_QUESTION_RE
+
 from .attributes import attribute_keys, attributes, requested_attributes
 
 _WORDS = re.compile(r"[^\W\d_][\w'-]*", re.UNICODE)
@@ -20,6 +22,9 @@ _SELF_REPORT = re.compile(
     re.I,
 )
 _CALENDAR = {name.casefold() for name in (*calendar.month_name, *calendar.day_name)}
+# ground_dates appends a day, range, month or year in parentheses.
+_DATE = r"(?:(?:\d{1,2} )?(?:" + "|".join(calendar.month_name[1:]) + r") )?\d{4}"
+_GROUNDED = re.compile(rf"\({_DATE}(?: to {_DATE})?\)")
 _STOP = frozenset(
     "the this there that these those where when which what who whom whose why how and for from"
     " are was were been has had have did does can could would should will about with his her she"
@@ -44,9 +49,10 @@ class Turn:
     mentions: set[str]
     facets: set[str]
     self_report: bool
+    grounded: bool
 
 
-def _turns(records: list[dict], requested: set[str], inference: bool):
+def _turns(records: list[dict], requested: set[str], inference: bool, temporal: bool):
     for record in records:
         raw = record.get("metadata_json") or {}
         if isinstance(raw, str):
@@ -73,6 +79,7 @@ def _turns(records: list[dict], requested: set[str], inference: bool):
                 mentions - _STOP - _CALENDAR,
                 attributes(words) & requested if requested else set(),
                 inference and bool(_SELF_REPORT.search(message)),
+                temporal and bool(_GROUNDED.search(message)),
             )
 
 
@@ -85,7 +92,7 @@ def dialogue_links(records: list[dict], query: str) -> tuple[dict[str, float], l
         # For recommendations a related experience can support a judgement.
         # A factual question about a specific instance still needs that instance.
         requested.update(attributes(list(words)))
-    turns = list(_turns(records, requested, inference))
+    turns = list(_turns(records, requested, inference, bool(WHEN_QUESTION_RE.match(query))))
     if not turns:
         return {}, []
     speakers = {turn.speaker for turn in turns}
@@ -119,7 +126,10 @@ def dialogue_links(records: list[dict], query: str) -> tuple[dict[str, float], l
             score *= 1.8
             if self_report:
                 score *= 1.5
-        scores[turn.chunk] = max(scores[turn.chunk], score)
+        # A date only supports the matching turn, never the entire chunk
+        # or another session reached through a name in that turn.
+        dated = turn.grounded and bool(matches) and (not addressed or turn.speaker in addressed)
+        scores[turn.chunk] = max(scores[turn.chunk], score * 1.5 if dated else score)
         for name in sorted(turn.mentions - words):
             if name not in links or score > links[name][1]:
                 links[name] = turn, score
