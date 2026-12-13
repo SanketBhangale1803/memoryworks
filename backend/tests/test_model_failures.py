@@ -114,3 +114,59 @@ def test_a_stream_that_failed_mid_answer_is_not_repeated(monkeypatch, caplog):
         providers.stream_text("Where?", on_text=shown.append)
     assert shown == ["Par"] and len(calls) == 1
     assert "ReadError" in caplog.text and "retrying" not in caplog.text
+
+
+def test_an_answer_says_when_its_model_was_unavailable(graph, monkeypatch):
+    from app.audit import AuditService
+    from app.hcag_adapter import HCAGAdapter
+    from app.ingestion import IngestionService
+    from app.retrieval import RetrievalService
+    from app.retrieval.service import MODEL_UNAVAILABLE_NOTE
+
+    hcag = HCAGAdapter(graph)
+    ingestion = IngestionService(graph, hcag, AuditService())
+    project_id = ingestion.create_project("Payments")
+    ingestion.ingest_item(
+        project_id,
+        "doc",
+        "Refund runbook",
+        "Refunds over $500 must be approved by the finance team before they are issued.",
+    )
+    from app.core.config import settings
+
+    # A configured provider, as in production; every call is refused with 402.
+    monkeypatch.setattr(settings, "openrouter_api_key", "test-key")
+    calls = _replies(monkeypatch, *[_status(402)] * 20)
+
+    result = RetrievalService(hcag).ask(
+        project_id, "Explain how refunds are handled and why finance approves them."
+    )
+
+    assert calls, "the model was asked"
+    assert result["answer"].startswith(MODEL_UNAVAILABLE_NOTE)
+    assert result["model"]["used"] is False
+    assert result["model"]["unavailable"] is True
+    assert result["model"]["failure"] == "402"
+    assert result["trust_score"]["level"] != "high"
+    assert result["confidence"] <= 0.6
+
+
+def test_an_answer_without_model_failures_is_left_alone(graph, monkeypatch):
+    from app.audit import AuditService
+    from app.hcag_adapter import HCAGAdapter
+    from app.ingestion import IngestionService
+    from app.retrieval import RetrievalService
+    from app.retrieval.service import MODEL_UNAVAILABLE_NOTE
+
+    hcag = HCAGAdapter(graph)
+    ingestion = IngestionService(graph, hcag, AuditService())
+    project_id = ingestion.create_project("Payments")
+    ingestion.ingest_item(
+        project_id, "doc", "Refund runbook", "Refunds over $500 must be approved by finance."
+    )
+    monkeypatch.setattr(providers, "configured_model", lambda _requested=None: None)
+
+    result = RetrievalService(hcag).ask(project_id, "Who must approve refunds over $500?")
+
+    assert MODEL_UNAVAILABLE_NOTE not in result["answer"]
+    assert "unavailable" not in result.get("model", {})

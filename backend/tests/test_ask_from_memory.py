@@ -178,3 +178,29 @@ def test_one_shared_name_does_not_make_a_memory_the_answer(graph):
     assert grounded is not None
     texts = [item.text for item in grounded[1]]
     assert texts == ["Jon is currently reading the book The Lean Startup."]
+
+
+def test_a_cited_source_contributes_only_memories_about_the_question(graph):
+    hcag = HCAGAdapter(graph)
+    ingestion = IngestionService(graph, hcag, AuditService())
+    project_id = ingestion.create_project("Platform")
+    ingestion.ingest_item(
+        project_id,
+        "doc",
+        "Platform handbook",
+        (
+            "The billing service retries failed card charges three times before alerting.\n"
+            "Laptops must be encrypted before they join the office network.\n"
+            "Interns must not merge to main without a reviewer.\n"
+            "The billing service stores invoices in Postgres for seven years."
+        ),
+        source_id="upload:handbook",
+    )
+
+    response = RetrievalService(hcag).ask(
+        project_id, "How does the billing service handle failed card charges?"
+    )
+
+    contents = " ".join(unit["content"] for unit in response["memory_units"]).casefold()
+    assert "laptop" not in contents
+    assert "intern" not in contents

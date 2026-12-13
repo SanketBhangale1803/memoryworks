@@ -112,4 +112,35 @@ def test_other_list_tools_return_one_object(monkeypatch):
     )
 
     assert len(content) == 1
-    assert json.loads(content[0].text) == {"items": [{"id": 1}, {"id": 2}], "count": 2}
+    assert json.loads(content[0].text) == {
+        "items": [{"id": 1}, {"id": 2}],
+        "count": 2,
+        "total": 2,
+    }
+
+
+def test_memory_search_is_bounded_and_compact(monkeypatch):
+    memories = [
+        {
+            "id": f"mem_{n}",
+            "type": "incident",
+            "content": f"Incident {n}",
+            "workspace_id": "wsp_x",
+            "project_id": "prj_x",
+            "created_at": "2026-12-13",
+            "updated_at": "2026-12-13",
+            "valid_to": None,
+            "is_latest": True,
+        }
+        for n in range(60)
+    ]
+    content = _call(
+        monkeypatch,
+        "orgmemory_search_memories",
+        {"project_id": "prj_x", "memory_type": "incident", "limit": 10},
+        memories,
+    )
+
+    result = json.loads(content[0].text)
+    assert result["count"] == 10 and result["total"] == 60
+    assert result["items"][0] == {"id": "mem_0", "type": "incident", "content": "Incident 0"}

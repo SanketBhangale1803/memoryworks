@@ -493,6 +493,45 @@ def _term_forms(term: str) -> set[str]:
     return {form for form in forms if len(form) >= 3}
 
 
+RISK_HEADING_TERMS = frozenset(
+    {"risk", "risks", "risky", "blocker", "blockers", "blocked", "launch", "readiness"}
+)
+# A capitalized word after the first ("Kubernetes", "Stripe", "MinIO") names
+# something. Identifiers keep their dots, dashes and underscores.
+_NAMED_RE = re.compile(r"(?<=[\s(\"'`])([A-Z][\w.-]*[\w])")
+
+
+_QUESTION_START = re.compile(
+    r"^\s*(?:what|which|who|whom|whose|when|where|why|how|is|are|was|were|do|does|did|"
+    r"can|could|should|would|will|has|have|had)\b",
+    re.I,
+)
+
+
+def is_question(query: str) -> bool:
+    return query.rstrip().endswith("?") or bool(_QUESTION_START.match(query))
+
+
+def _names(name: str, text: str) -> bool:
+    """True when ``text`` mentions ``name``. Short names ("QA", "CI") count too:
+    the term matcher skips words under three letters."""
+    lowered, wanted = text.casefold(), name.casefold()
+    return bool(re.search(rf"(?<!\w){re.escape(wanted)}(?!\w)", lowered)) or _matches(
+        wanted, lowered
+    )
+
+
+def named_terms(query: str) -> list[str]:
+    """Names a question uses mid-sentence, in order, without duplicates."""
+    found: dict[str, None] = {}
+    for sentence in re.split(r"(?<=[.?!])\s+", query.strip()):
+        for match in _NAMED_RE.finditer(sentence):
+            word = match.group(1)
+            if word != "I" and len(word) > 1:
+                found.setdefault(word, None)
+    return list(found)
+
+
 def _matches(term: str, text: str) -> bool:
     return any(form in text for form in _term_forms(term))
 
@@ -638,13 +677,36 @@ def universal_evidence_answer(query: str, evidence: list[GraphEvidence]) -> dict
         if len(findings) >= limit:
             break
 
+    # The risk facet widens retrieval for words like "production" or "missing",
+    # but only a question that asks about risks gets a risk heading: "What is
+    # the cluster name used in production?" is not a launch-risk review.
+    asks_risks = bool(set(plan.tokens) & RISK_HEADING_TERMS)
     answer_lines = [
         (
             "**Launch risks supported by current company memory**"
-            if "risk" in plan.facets
+            if "risk" in plan.facets and asks_risks
             else "**Answer from current company memory**"
         )
     ]
+    # A name the question uses that no source mentions ("Kubernetes" in a
+    # project that never mentions it) means these sources are about something
+    # else. Say so, keep the closest sources visible, and do not claim support.
+    # Only a question is about the names it uses: "Post a Slack update for R42"
+    # names where to act, and its sources need not mention Slack.
+    unnamed = (
+        [
+            name
+            for name in named_terms(query)
+            if not any(_names(name, f"{item.text} {item.source_title}") for item in evidence)
+        ]
+        if is_question(query)
+        else []
+    )
+    if unnamed:
+        answer_lines = [
+            f"Nothing in the searched sources mentions {' or '.join(unnamed)}. "
+            "The closest sources are:"
+        ]
     if when:
         # A "when" question is answered with the date; the turn is the evidence.
         answer_lines = [f"**{when}**"]
@@ -658,7 +720,7 @@ def universal_evidence_answer(query: str, evidence: list[GraphEvidence]) -> dict
         ),
         "safe_actions": [],
         "approval_required": [],
-        "sufficient": True,
+        "sufficient": not unnamed,
         "supporting_chunk_ids": list(dict.fromkeys(item.chunk_id for _, item in findings)),
         "query_plan": plan.trace(),
     }

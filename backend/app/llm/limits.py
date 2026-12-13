@@ -96,6 +96,15 @@ class LLMBudget:
 
     task_id: str = ""
     _shared: shared_state.TaskBudget | None = field(default=None, repr=False)
+    # Why model calls in this task failed ("402", "ConnectError", ...), so an
+    # answer that fell back can say the model was unavailable.
+    failures: list[str] = field(default_factory=list)
+
+    def note_failure(self, reason: str) -> None:
+        if self.parent:
+            self.parent.note_failure(reason)
+        with self._lock:
+            self.failures.append(reason)
 
     def _sync(self, snapshot):
         state, remaining = snapshot

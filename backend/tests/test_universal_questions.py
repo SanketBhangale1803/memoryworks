@@ -108,3 +108,91 @@ def test_missing_local_answer_automatically_activates_authorized_workspace_conte
         workspace_project_ids=[frontend, platform],
     )
     assert local_only["answer"] == "I do not have enough company memory to answer this confidently."
+
+
+def _evidence(title: str, text: str, chunk: str):
+    from app.graph.base import GraphEvidence
+
+    return GraphEvidence(
+        chunk_id=chunk,
+        text=text,
+        source_type="repo_file",
+        source_title=title,
+        source_url="",
+        score=60.0,
+    )
+
+
+def test_a_name_no_source_mentions_is_reported_not_answered():
+    from app.retrieval.universal import universal_evidence_answer
+
+    evidence = [
+        _evidence(
+            "orchestration/PLAN.md",
+            "Default-branch failures cluster across SHAs; production polling uses the "
+            "workflow name.",
+            "c1",
+        )
+    ]
+    result = universal_evidence_answer(
+        "What is the Kubernetes cluster name used in production?", evidence
+    )
+
+    assert result["answer"].startswith("Nothing in the searched sources mentions Kubernetes.")
+    assert result["sufficient"] is False
+    assert "Launch risks" not in result["answer"]
+
+
+def test_a_named_subject_the_sources_mention_still_answers():
+    from app.retrieval.universal import universal_evidence_answer
+
+    evidence = [
+        _evidence(
+            "deploy/README.md",
+            "The Kubernetes cluster used in production is named prod-east.",
+            "c1",
+        )
+    ]
+    result = universal_evidence_answer(
+        "What is the Kubernetes cluster name used in production?", evidence
+    )
+
+    assert result["sufficient"] is True
+    assert "prod-east" in result["answer"]
+    assert result["answer"].startswith("**Answer from current company memory**")
+
+
+def test_named_terms_skip_the_first_word_and_keep_identifiers():
+    from app.retrieval.universal import named_terms
+
+    assert named_terms("What does HCAG_ACTIVATION do?") == ["HCAG_ACTIVATION"]
+    assert named_terms("Who owns Payments? And what does Stripe do?") == ["Payments", "Stripe"]
+    assert named_terms("Where is the rate limiter?") == []
+
+
+def test_short_names_the_sources_mention_are_found():
+    from app.retrieval.universal import universal_evidence_answer
+
+    evidence = [
+        _evidence(
+            "Launch channel decision",
+            "The launch update must be posted to Slack after QA signs off and mention M42.",
+            "c1",
+        )
+    ]
+    result = universal_evidence_answer(
+        "Post a Slack launch update about QA and migration M42.", evidence
+    )
+
+    assert not result["answer"].startswith("Nothing in the searched sources")
+
+
+def test_an_instruction_naming_where_to_act_is_not_refused():
+    from app.retrieval.universal import universal_evidence_answer
+
+    evidence = [
+        _evidence("Launch source", "The launch update must mention that QA approved R42.", "c1")
+    ]
+    result = universal_evidence_answer("Post a Slack update for release R42.", evidence)
+
+    assert not result["answer"].startswith("Nothing in the searched sources")
