@@ -22,11 +22,10 @@ from __future__ import annotations
 
 import json
 import re
-import sqlite3
 from contextlib import nullcontext
 from typing import Any
 
-from app.core.database import connect, new_id, rows, utcnow
+from app.core.database import Connection, connect, julian_day, new_id, rows, utcnow
 from app.governance.scopes import ScopeService
 
 # Closed vocabulary: reward is derived from these, so they have to mean the same
@@ -59,9 +58,9 @@ NEGATIVE_ACTIONS = {"rejected", "dismissed", "ignored"}
 _SLUG_RE = re.compile(r"[^a-z0-9_]+")
 # GitHub can deliver events out of order. Keep insertion order for existing
 # writers and use the provider's timestamp for deduplicated GitHub observations.
-_OUTCOME_ORDER = """ORDER BY
+_OUTCOME_ORDER = f"""ORDER BY
     CASE WHEN idempotency_key != '' AND signal IN ('ci', 'github')
-         THEN julianday(observed_at) ELSE julianday(created_at) END,
+         THEN {julian_day('observed_at')} ELSE {julian_day('created_at')} END,
     created_at, rowid"""
 
 
@@ -170,7 +169,7 @@ def record_action(
     target: str = "",
     detail: dict[str, Any] | None = None,
     idempotency_key: str = "",
-    _conn: sqlite3.Connection | None = None,
+    _conn: Connection | None = None,
 ) -> dict[str, Any]:
     """Log what was done with a served context. Raises if the context is unknown."""
     context = _context_row(context_event_id, workspace_id)
@@ -216,7 +215,7 @@ def record_outcome(
     detail: dict[str, Any] | None = None,
     observed_at: str = "",
     idempotency_key: str = "",
-    _conn: sqlite3.Connection | None = None,
+    _conn: Connection | None = None,
 ) -> dict[str, Any]:
     """Log what happened after the action. Raises if the context is unknown."""
     context = _context_row(context_event_id, workspace_id)
@@ -277,7 +276,7 @@ def record_action_outcome(
     detail: dict[str, Any] | None = None,
     observed_at: str = "",
     idempotency_key: str = "",
-    _conn: sqlite3.Connection | None = None,
+    _conn: Connection | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Write both legs atomically or reconstruct their original receipt."""
     context = _context_row(context_event_id, workspace_id)

@@ -12,7 +12,7 @@ from datetime import UTC, datetime
 from math import exp
 from typing import Any
 
-from app.core.database import connect, row, utcnow
+from app.core.database import connect, row, upsert, utcnow
 
 FAST_HALF_LIFE_DAYS = 14.0
 SLOW_HALF_LIFE_DAYS = 180.0
@@ -73,9 +73,12 @@ def reinforce_memory(
     updated = utcnow()
     with connect() as conn:
         conn.execute(
-            "INSERT OR REPLACE INTO memory_dynamics "
-            "(project_id,source_id,content_hash,fast_weight,slow_weight,reinforcement_count,"
-            "first_seen_at,last_reinforced_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?)",
+            upsert(
+                "memory_dynamics",
+                "project_id source_id content_hash fast_weight slow_weight "
+                "reinforcement_count first_seen_at last_reinforced_at updated_at",
+                "project_id source_id content_hash",
+            ),
             (
                 project_id,
                 source_id,

@@ -685,7 +685,7 @@ class ConnectorRuntime:
     @staticmethod
     def _tool_call_visibility(principal: dict[str, Any]) -> tuple[str, tuple]:
         if principal.get("role") in {"owner", "admin"}:
-            return "1", ()
+            return "1=1", ()
         return "user_id=?", (principal["id"],)
 
     def list_tool_calls(self, principal: dict[str, Any], status: str = "") -> list[dict[str, Any]]:

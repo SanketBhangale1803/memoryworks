@@ -19,7 +19,7 @@ import re
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from app.core.database import connect, rows, utcnow
+from app.core.database import connect, rows, upsert, utcnow
 
 # Each connection attempt's state is valid for this long (OAuthStateStore), so
 # its start time is its expiry minus this.
@@ -56,19 +56,6 @@ _PROBLEM_OR_STATE = re.compile(
     re.I,
 )
 
-OUTCOMES_DDL = """
-CREATE TABLE IF NOT EXISTS connector_auth_outcomes (
-  state TEXT PRIMARY KEY, workspace_id TEXT NOT NULL DEFAULT '', provider TEXT NOT NULL,
-  outcome TEXT NOT NULL, detail TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL
-)
-"""
-
-
-def _ensure_outcomes_table() -> None:
-    # A new table, so CREATE TABLE IF NOT EXISTS is a complete migration here.
-    with connect() as conn:
-        conn.execute(OUTCOMES_DDL)
-
 
 def record_auth_outcome(
     state: str, provider: str, outcome: str, detail: str = "", workspace_id: str = ""
@@ -78,13 +65,16 @@ def record_auth_outcome(
     Best effort — recording an outcome must never be the reason a callback fails.
     """
     try:
-        _ensure_outcomes_table()
         if not workspace_id:
             flow = rows("SELECT workspace_id FROM oauth_flows WHERE state=?", (state,))
             workspace_id = str(flow[0]["workspace_id"]) if flow else ""
         with connect() as conn:
             conn.execute(
-                "INSERT OR REPLACE INTO connector_auth_outcomes VALUES (?,?,?,?,?,?)",
+                upsert(
+                    "connector_auth_outcomes",
+                    "state workspace_id provider outcome detail created_at",
+                    "state",
+                ),
                 (state, workspace_id, provider, outcome, detail[:500], utcnow()),
             )
     except Exception:  # noqa: BLE001
@@ -148,7 +138,6 @@ def provider_status(
 ) -> dict[str, Any]:
     now = now or datetime.now(UTC)
     since = now - timedelta(days=days)
-    _ensure_outcomes_table()
 
     connections = []
     for grant in rows(

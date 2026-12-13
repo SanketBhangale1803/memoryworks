@@ -10,7 +10,7 @@ import yaml
 
 from app.audit import AuditService
 from app.core.config import settings
-from app.core.database import connect, decode, new_id, row, rows, utcnow
+from app.core.database import connect, decode, new_id, row, rows, upsert, utcnow
 from app.graph.base import GraphEvidence, GraphStore
 from app.graph.graph_explainer import explain_paths
 from app.hcag_adapter import HCAGAdapter
@@ -76,7 +76,12 @@ class RunbookService:
         now = utcnow()
         with connect() as conn:
             conn.execute(
-                "INSERT OR REPLACE INTO runbooks VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                upsert(
+                    "runbooks",
+                    "id project_id runbook_key name description risk_level confidence "
+                    "yaml_path json_path payload_json created_at updated_at",
+                    "project_id runbook_key",
+                ),
                 (
                     runbook_id,
                     project_id,
