@@ -67,7 +67,7 @@ def _ledger_rows(surface: str) -> list[dict]:
         found = conn.execute(
             "SELECT id, surface, query FROM context_events WHERE surface=?", (surface,)
         ).fetchall()
-    return [dict(zip(("id", "surface", "query"), row, strict=True)) for row in found]
+    return [dict(row) for row in found]
 
 
 class FakeGitHub:

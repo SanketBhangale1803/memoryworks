@@ -1,12 +1,10 @@
-"""Also loaded as a pytest plugin by the Postgres CI job for per-test isolation."""
+"""Exercise the application database API on both supported dialects."""
 
 import os
 import sqlite3
-from uuid import uuid4
 
 import psycopg
 import pytest
-from psycopg import sql
 
 from app.core import database as db
 from app.core.config import settings
@@ -14,21 +12,8 @@ from scripts.sqlite_to_postgres import migrate
 
 
 @pytest.fixture(autouse=True)
-def isolated_store(monkeypatch, tmp_path):
+def isolated_sqlite(monkeypatch, tmp_path):
     monkeypatch.setattr(settings, "sqlite_path", tmp_path / "test.db")
-    url = os.getenv("DATABASE_URL")
-    if not url:
-        yield
-        return
-    schema = "test_" + uuid4().hex
-    with psycopg.connect(url, autocommit=True) as conn:
-        conn.execute(sql.SQL("CREATE SCHEMA {}").format(sql.Identifier(schema)))
-        separator = "&" if "?" in url else "?"
-        monkeypatch.setenv("DATABASE_URL", f"{url}{separator}options=-csearch_path%3D{schema}")
-        try:
-            yield
-        finally:
-            conn.execute(sql.SQL("DROP SCHEMA {} CASCADE").format(sql.Identifier(schema)))
 
 
 @pytest.fixture(params=["sqlite", "postgres"])

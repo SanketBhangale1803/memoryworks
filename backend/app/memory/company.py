@@ -4,7 +4,7 @@ import json
 import re
 from typing import Any
 
-from app.core.database import connect, decode, new_id, row, rows, utcnow
+from app.core.database import connect, database_url, decode, new_id, row, rows, utcnow
 from app.governance import ScopeService
 from app.graph.base import GraphStore
 from app.memory.extraction import extract_atomic_memories
@@ -117,9 +117,10 @@ class CompanyMemoryService:
         if previous and previous["content"].casefold() == content.casefold():
             existing_sources = json.loads(previous.get("source_ids_json") or "[]")
             merged_sources = list(dict.fromkeys([*existing_sources, *source_ids]))
+            maximum = "greatest" if database_url() else "max"
             with connect() as conn:
                 conn.execute(
-                    "UPDATE memory_units SET source_ids_json=?,confidence=max(confidence,?),updated_at=? WHERE id=?",
+                    f"UPDATE memory_units SET source_ids_json=?,confidence={maximum}(confidence,?),updated_at=? WHERE id=?",
                     (json.dumps(merged_sources), confidence, now, previous["id"]),
                 )
             for source_id in source_ids:

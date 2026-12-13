@@ -104,16 +104,30 @@ jobs:
         run: python -m pytest tests -q
 
   postgres:
-    name: PostgreSQL 16 (application state)
+    name: PostgreSQL 16 (Redis ${{ matrix.redis }}, shard ${{ matrix.shard }})
+    strategy:
+      fail-fast: false
+      matrix:
+        redis: [false, true]
+        shard: [1/4, 2/4, 3/4, 4/4]
     runs-on: ubuntu-latest
     services:
+      redis:
+        image: redis:7
+        ports:
+          - 6379/tcp
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s --health-timeout 5s --health-retries 10
       postgres:
         image: postgres:16
         env:
           POSTGRES_HOST_AUTH_METHOD: trust
           POSTGRES_DB: memoryworks_test
-        ports:
-          - 5432/tcp
+        # The authorization matrix opens thousands of short connections.
+        # Share the runner-local socket to avoid exhausting forwarded TCP ports.
+        volumes:
+          - /tmp/memoryworks-pg:/var/run/postgresql
         options: >-
           --health-cmd "pg_isready -U postgres -d memoryworks_test"
           --health-interval 5s --health-timeout 5s --health-retries 10
@@ -129,17 +143,17 @@ jobs:
           cache-dependency-path: |
             backend/requirements.txt
             backend/requirements-dev.txt
-      - run: pip install -r requirements-dev.txt
-      - name: Exercise the shared database API in isolated schemas
+      - run: pip install -r requirements-dev.txt pytest-xdist==3.6.1
+      - name: Run all backend tests in isolated schemas and key namespaces
         env:
-          DATABASE_URL: postgresql://postgres@localhost:${{ job.services.postgres.ports['5432'] }}/memoryworks_test
+          DATABASE_URL: postgresql://postgres@/memoryworks_test?host=/tmp/memoryworks-pg
           PYTHONPATH: tests
+          MW_TEST_SHARD: ${{ matrix.shard }}
         run: |
-          python -m pytest -q --tb=short -p test_database_dialects \
-            tests/test_database_dialects.py tests/test_background_jobs.py \
-            tests/test_memory_work.py tests/test_belief_ledger.py \
-            tests/test_github_signal_webhooks.py tests/test_org_operations.py \
-            tests/test_mcp_oauth_consent.py
+          if [[ "${{ matrix.redis }}" == true ]]; then
+            export REDIS_URL="redis://localhost:${{ job.services.redis.ports['6379'] }}/0"
+          fi
+          python -m pytest tests -q --tb=short -n auto -p test_shared_state
 
   redis:
     name: Redis 7 (shared state)

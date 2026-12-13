@@ -289,29 +289,21 @@ def test_a_failed_run_discredits_the_precedent_it_was_given(graph, origin, monke
     assert get(taught["id"])["failures"] == 1
 
 
-def test_a_database_created_before_skill_tracking_is_migrated(graph, tmp_path):
+def test_a_database_created_before_skill_tracking_is_migrated(graph, legacy_database):
     """CREATE TABLE IF NOT EXISTS cannot add a column to an existing table.
 
     Every test elsewhere uses a fresh database and would miss this; a real
     deployment would fail on the first execution after upgrading.
     """
-    import sqlite3
+    from app.core.database import connect
 
-    from app.core.database import init_db
-
-    legacy = tmp_path / "legacy.db"
     # The shape execution_runs had before skills existed, indexed columns included.
-    with sqlite3.connect(legacy) as conn:
-        conn.execute(
-            "CREATE TABLE execution_runs ("
-            "id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL DEFAULT '',"
-            "project_id TEXT NOT NULL, status TEXT NOT NULL DEFAULT '',"
-            "created_at TEXT NOT NULL DEFAULT '', updated_at TEXT NOT NULL DEFAULT '')"
-        )
-    settings.sqlite_path = legacy
-
-    init_db()
-
-    with sqlite3.connect(legacy) as conn:
-        columns = {row[1] for row in conn.execute("PRAGMA table_info(execution_runs)")}
-    assert "skill_ids_json" in columns
+    with legacy_database(
+        "CREATE TABLE execution_runs ("
+        "id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL DEFAULT '',"
+        "project_id TEXT NOT NULL, status TEXT NOT NULL DEFAULT '',"
+        "created_at TEXT NOT NULL DEFAULT '', updated_at TEXT NOT NULL DEFAULT '')"
+    ):
+        pass
+    with connect() as conn:
+        assert conn.execute("SELECT skill_ids_json FROM execution_runs").fetchall() == []

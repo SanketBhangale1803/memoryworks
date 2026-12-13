@@ -1,4 +1,3 @@
-import sqlite3
 from datetime import UTC, datetime, timedelta
 
 import jwt
@@ -90,9 +89,7 @@ def test_hydration_preserves_inactive_or_deleted_membership(team, status):
 
 
 @pytest.mark.parametrize("legacy", [False, True])
-def test_fresh_instance_hydrates_and_registers_portable_session(
-    graph, monkeypatch, tmp_path, legacy
-):
+def test_fresh_instance_hydrates_and_registers_portable_session(graph, fresh_database, legacy):
     session = sign_in("fresh")
     token = session["token"]
     claims = jwt.decode(
@@ -104,7 +101,7 @@ def test_fresh_instance_hydrates_and_registers_portable_session(
     if legacy:
         claims.pop("jti")
         token = REAL_SESSION_PREFIX + jwt.encode(claims, settings.jwt_secret, algorithm="HS256")
-    monkeypatch.setattr(settings, "sqlite_path", tmp_path / "fresh.db")
+    fresh_database()
     assert rows("SELECT * FROM sessions") == []
     assert rows("SELECT * FROM revoked_sessions") == []
     principal = me_from_token(token)
@@ -118,9 +115,9 @@ def test_fresh_instance_hydrates_and_registers_portable_session(
         assert stored["id"] == claims["jti"]
 
 
-def test_logout_of_unseen_token_prevents_first_sight_hydration(graph, monkeypatch, tmp_path):
+def test_logout_of_unseen_token_prevents_first_sight_hydration(graph, fresh_database):
     token = sign_in("unseen")["token"]
-    monkeypatch.setattr(settings, "sqlite_path", tmp_path / "fresh.db")
+    fresh_database()
     logout(token)
     assert me_from_token(token) is None
     assert rows("SELECT * FROM users") == []
@@ -255,12 +252,12 @@ def test_member_removal_rejects_other_workspace_owner(team):
     )
 
 
-def test_existing_database_gains_revocation_table_and_delete_trigger(graph):
+def test_existing_database_gains_revocation_table_and_delete_trigger(graph, legacy_database):
     # Simulate the schema shipped before revocation support.
     start = SCHEMA.index("CREATE TABLE IF NOT EXISTS revoked_sessions")
     end = SCHEMA.index("CREATE TABLE IF NOT EXISTS knowledge_items", start)
-    with sqlite3.connect(settings.sqlite_path) as conn:
-        conn.executescript(SCHEMA[:start] + SCHEMA[end:])
+    with legacy_database(SCHEMA[:start] + SCHEMA[end:]):
+        pass
     init_db()
     session = sign_in("upgrade")
     with connect() as conn:
