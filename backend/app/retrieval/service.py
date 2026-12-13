@@ -131,6 +131,37 @@ def should_run_diagnostics(route: RouteResult, sufficient: bool, confidence: flo
     return (not sufficient) or confidence < LOW_CONFIDENCE_THRESHOLD
 
 
+MODEL_UNAVAILABLE_NOTE = (
+    "_The answer model is unavailable right now, so this lists the matching sources "
+    "instead of a written answer._"
+)
+
+
+def _flag_model_outage(result: dict[str, Any], budget: Any) -> dict[str, Any]:
+    """Say so when an answer fell back because its model calls failed.
+
+    A fallback answer is raw source excerpts. Shown as a normal answer with high
+    trust, it reads as MemoryWorks answering badly; on 2026-12-13 every answer
+    looked like that for hours while the model provider returned 402.
+    """
+    model = result.get("model")
+    failures = list(getattr(budget, "failures", []) or [])
+    if not failures or not isinstance(model, dict) or model.get("used"):
+        return result
+    model["unavailable"] = True
+    model["failure"] = failures[-1]
+    answer = str(result.get("answer") or "")
+    if answer and MODEL_UNAVAILABLE_NOTE not in answer:
+        result["answer"] = f"{MODEL_UNAVAILABLE_NOTE}\n\n{answer}"
+    trust = result.get("trust_score")
+    if isinstance(trust, dict) and trust.get("level") == "high":
+        trust["level"] = "medium"
+        trust["reason"] = "The answer model was unavailable; these are unsynthesized sources."
+    if isinstance(result.get("confidence"), int | float):
+        result["confidence"] = min(float(result["confidence"]), 0.6)
+    return result
+
+
 class RetrievalService:
     def __init__(self, hcag: HCAGAdapter, audit: AuditService | None = None):
         self.hcag = hcag
@@ -150,9 +181,9 @@ class RetrievalService:
             llm_budget(
                 settings.org_memory_answer_llm_budget_seconds,
                 settings.org_memory_answer_max_llm_calls,
-            ),
+            ) as budget,
         ):
-            return self._ask(project_id, query, *args, **kwargs)
+            return _flag_model_outage(self._ask(project_id, query, *args, **kwargs), budget)
 
     def _ask(
         self,

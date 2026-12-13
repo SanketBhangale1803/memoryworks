@@ -203,6 +203,7 @@ def _call_with_one_retry(provider: ModelProvider, prompt: str) -> str:
                 " (retrying once)" if retry else "",
             )
             if not retry:
+                _note_failure(str(status or type(exc).__name__))
                 raise
         except LLMUnavailable as exc:
             logger.warning(
@@ -211,6 +212,7 @@ def _call_with_one_retry(provider: ModelProvider, prompt: str) -> str:
                 provider.model,
                 exc,
             )
+            _note_failure("refused")
             raise
         except (KeyError, IndexError, TypeError, ValueError) as exc:
             # A 200 whose body is not the shape the provider documents.
@@ -220,8 +222,15 @@ def _call_with_one_retry(provider: ModelProvider, prompt: str) -> str:
                 provider.model,
                 type(exc).__name__,
             )
+            _note_failure(type(exc).__name__)
             raise
     raise AssertionError("unreachable")
+
+
+def _note_failure(reason: str) -> None:
+    budget = current_budget()
+    if budget is not None:
+        budget.note_failure(reason)
 
 
 @contextmanager
@@ -431,6 +440,7 @@ def stream_text(
                 " (retrying once)" if retry else "",
             )
             if not retry:
+                _note_failure(str(status or type(exc).__name__))
                 raise
     raise AssertionError("unreachable")
 
