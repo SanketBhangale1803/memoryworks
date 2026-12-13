@@ -131,9 +131,10 @@ def should_run_diagnostics(route: RouteResult, sufficient: bool, confidence: flo
     return (not sufficient) or confidence < LOW_CONFIDENCE_THRESHOLD
 
 
+# Plain text: the chat renders "_..._" literally.
 MODEL_UNAVAILABLE_NOTE = (
-    "_The answer model is unavailable right now, so this lists the matching sources "
-    "instead of a written answer._"
+    "The answer model is unavailable right now, so this lists the matching sources "
+    "instead of a written answer."
 )
 
 
