@@ -590,14 +590,30 @@ def orgmemory_ask(project_id: str, query: str, detail: str = "compact") -> dict:
 
 
 @mcp.tool(annotations=READ_ONLY, meta={"orgmemory/toolKind": "read"})
-def orgmemory_search_memories(project_id: str, memory_type: str = "", latest: bool = True) -> dict:
-    """Search source-backed atomic memories for a project."""
-    return _listed(
+def orgmemory_search_memories(
+    project_id: str, memory_type: str = "", latest: bool = True, limit: int = 25
+) -> dict:
+    """Search source-backed atomic memories for a project.
+
+    Returns up to ``limit`` memories (default 25, at most 200) with the fields an
+    agent reasons with, plus ``total``: how many matched. One project held 125
+    incidents (127 KB) and the unbounded list did not fit an agent's context.
+    """
+    found = list(
         call(
             "GET",
             f"/api/memory/units?project_id={project_id}&type={memory_type}&latest={str(latest).lower()}",
         )
+        or []
     )
+    shown = [
+        {key: memory[key] for key in MEMORY_FIELDS if key in memory}
+        for memory in found[: max(1, min(int(limit), 200))]
+    ]
+    return {**_listed(shown), "total": len(found)}
+
+
+MEMORY_FIELDS = ("id", "type", "subject", "content", "confidence", "valid_from", "source_ids")
 
 
 @mcp.tool(annotations=READ_ONLY, meta={"orgmemory/toolKind": "read"})
