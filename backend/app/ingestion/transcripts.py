@@ -160,6 +160,13 @@ def _chunk_turns(
         # Keep a question with its reply when the boundary falls between them.
         if end < len(turns) and end - covered > 1 and turns[end - 1][1].endswith("?"):
             end -= 1
+        # In an exchange a reply often depends on a much earlier turn.
+        # Anchor the final window at the session end. Reuse spare capacity
+        # without changing the number of chunks, the cap or the session.
+        if end == len(turns) and start and any(name != turns[0][0] for name, _, _ in turns):
+            while start and size + costs[start - 1] <= CHUNK_TOKENS:
+                start -= 1
+                size += costs[start]
         group = turns[start:end]
         speakers = list(dict.fromkeys(speaker for speaker, _, _ in group))
         text = "\n".join([stamp, *(f"{speaker}: {message}" for speaker, message, _ in group)])
