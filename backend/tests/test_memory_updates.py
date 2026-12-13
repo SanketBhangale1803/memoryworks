@@ -104,3 +104,20 @@ def test_a_record_that_says_it_supersedes_another_retires_it_in_either_order(gra
         assert new[0] in current, order
         assert old[0] not in current, order
         assert CompanyMemoryService(graph).relationships(project_id, "UPDATES"), order
+
+
+def test_duplicate_memory_merges_sources_and_retains_highest_confidence(graph):
+    project_id = IngestionService(graph, HCAGAdapter(graph), AuditService()).create_project("Merge")
+    service = CompanyMemoryService(graph)
+
+    def report(source, confidence):
+        return service.create(
+            project_id, "fact", "cache", "The cache is shared.", [source], confidence, {}
+        )
+
+    original = report("first", 0.7)
+    stronger = report("second", 0.9)
+    repeated = report("first", 0.6)
+    assert original["id"] == stronger["id"] == repeated["id"]
+    assert stronger["confidence"] == repeated["confidence"] == 0.9
+    assert repeated["source_ids"] == ["first", "second"]
