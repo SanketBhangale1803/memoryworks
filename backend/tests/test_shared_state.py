@@ -238,3 +238,32 @@ def test_other_instance_polls_streams_and_stops_authorized_run(graph, monkeypatc
     ]
     b.delete(shared_state.key("org-run", rid))
     assert reader.get(rid, workspace)["status"] == "cancelled"
+
+
+def test_redis_outage_falls_back_to_the_local_limit(replicas, monkeypatch, caplog):
+    monkeypatch.setattr(settings, "api_rate_limit_public_per_minute", 1)
+
+    def down(*args):
+        raise shared_state.RedisError("connection refused")
+
+    monkeypatch.setattr(shared_state.RedisWindow, "check", down)
+    app = FastAPI()
+    app.add_middleware(APIGuardMiddleware)
+    app.get("/api/test")(lambda: {})
+    with TestClient(app) as client, caplog.at_level("WARNING", logger="app.core.api_guard"):
+        assert client.get("/api/test").status_code == 200
+        limited = client.get("/api/test")
+    assert limited.status_code == 429
+    assert caplog.text.count("Redis rate limiter unavailable") == 1
+
+
+def test_stop_elsewhere_reports_false_without_redis_or_when_it_fails(monkeypatch):
+    monkeypatch.setattr(shared_state, "client", lambda: None)
+    assert shared_state.stop_elsewhere("run", "owner") is False
+
+    def down(*args):
+        raise shared_state.RedisError("down")
+
+    monkeypatch.setattr(shared_state, "client", lambda: object())
+    monkeypatch.setattr(shared_state, "request_stop", down)
+    assert shared_state.stop_elsewhere("run", "owner") is False

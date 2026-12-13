@@ -205,6 +205,21 @@ class RedisRuns:
         return self.db.transaction(change, name, value_from_callable=True)
 
 
+def stop_elsewhere(run_id: str, owner: str) -> bool:
+    """Ask whichever instance runs ``run_id`` to stop it.
+
+    False without Redis, when ``owner`` did not start the run, or when Redis
+    cannot be reached: a stop that cannot be delivered is reported, not raised.
+    """
+    db = client()
+    if db is None:
+        return False
+    try:
+        return request_stop(db, run_id, owner)
+    except RedisError:
+        return False
+
+
 def request_stop(db: Redis, run_id: str, owner: str) -> bool:
     return bool(
         db.eval(

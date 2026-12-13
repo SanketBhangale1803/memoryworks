@@ -2668,7 +2668,12 @@ def ask_stream_result(answer_id: str, authorization: str | None = Header(default
 def cancel_ask_stream(answer_id: str, authorization: str | None = Header(default=None)):
     """Stop an answer this caller started; it ends with a ``cancelled`` event."""
     principal = _authorize_workspace(authorization)
-    return {"cancelled": streams.cancel(answer_id, str(principal["id"]))}
+    owner = str(principal["id"])
+    # The answer may be running on another instance; Redis reaches it there.
+    return {
+        "cancelled": streams.cancel(answer_id, owner)
+        or shared_state.stop_elsewhere(answer_id, owner)
+    }
 
 
 @router.post("/execute")

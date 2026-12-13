@@ -16,7 +16,7 @@ from fastapi import APIRouter, Header, HTTPException, Query
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
-from app.core import streams
+from app.core import shared_state, streams
 from app.core.database import row
 from app.llm import AnswerCancelled, cancellable, raise_if_cancelled
 from app.llm.providers import configured_model, generate_grounded_json
@@ -622,16 +622,32 @@ def ask_org(request: AskRequest, authorization: str | None = Header(default=None
 def cancel_org_session(run_id: str, authorization: str | None = Header(default=None)):
     """Stop an Agent run this caller started; it ends at its next step or model call."""
     principal = _authenticate(authorization)
-    return {"cancelled": streams.cancel(run_id, str(principal["id"]))}
+    owner = str(principal["id"])
+    # The run may be executing on another instance; Redis reaches it there.
+    return {
+        "cancelled": streams.cancel(run_id, owner) or shared_state.stop_elsewhere(run_id, owner)
+    }
 
 
 @org_router.get("/ask/{run_id}")
-def org_session(run_id: str, authorization: str | None = Header(default=None)):
+def org_session(
+    run_id: str,
+    authorization: str | None = Header(default=None),
+    accept: str | None = Header(default=None),
+):
     principal = _authenticate(authorization)
     record = org_sessions.get(run_id, principal.get("active_workspace_id", ""))
     if not record:
         raise HTTPException(404, "Session not found")
     _authorize_agent_session(principal, record)
+    if "application/x-ndjson" in (accept or "") and shared_state.client() is not None:
+        # With shared state any instance can follow a run another one executes,
+        # so a console that lost its stream resumes it here.
+        return StreamingResponse(
+            org_sessions.events(record),
+            media_type="application/x-ndjson",
+            headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"},
+        )
     return record
 
 
