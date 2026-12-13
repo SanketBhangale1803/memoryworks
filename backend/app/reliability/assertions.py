@@ -69,15 +69,22 @@ class OperationalAssertionService:
             conn.execute(
                 upsert(
                     "operational_assertions",
-                    "id project_id title claim subject_type subject_id environment_scope status confidence trust_score created_at updated_at last_verified_at valid_from valid_to source_version commit_sha source_updated_at verification_owner verification_reason evidence_json affected_runbook_ids_json affected_runbook_step_ids_json approval_requirement policy_status",
+                    "id project_id title claim subject_type subject_id environment_scope "
+                    "status confidence trust_score created_at updated_at last_verified_at "
+                    "valid_from valid_to source_version commit_sha source_updated_at "
+                    "verification_owner verification_reason evidence_json "
+                    "affected_runbook_ids_json affected_runbook_step_ids_json "
+                    "approval_requirement policy_status",
                     "id",
-                    ":id,:project_id,:title,:claim,:subject_type,:subject_id,:environment_scope,:status,:confidence,:trust_score,:created_at,:updated_at,:last_verified_at,:valid_from,:valid_to,:source_version,:commit_sha,:source_updated_at,:verification_owner,:verification_reason,:evidence,:affected_runbook_ids,:affected_runbook_step_ids,:approval_requirement,:policy_status",
+                    named=True,
                 ),
                 {
                     **record,
-                    "evidence": json.dumps(evidence),
-                    "affected_runbook_ids": json.dumps(record["affected_runbook_ids"]),
-                    "affected_runbook_step_ids": json.dumps(record["affected_runbook_step_ids"]),
+                    "evidence_json": json.dumps(evidence),
+                    "affected_runbook_ids_json": json.dumps(record["affected_runbook_ids"]),
+                    "affected_runbook_step_ids_json": json.dumps(
+                        record["affected_runbook_step_ids"]
+                    ),
                 },
             )
         self._sync_graph(record)

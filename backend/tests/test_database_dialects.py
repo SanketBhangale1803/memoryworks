@@ -137,3 +137,36 @@ def test_bad_snapshot_rolls_back_the_entire_copy(tmp_path):
     with pytest.raises(psycopg.errors.ForeignKeyViolation):
         migrate(path, apply=True)
     assert db.rows("SELECT * FROM projects") == []
+
+
+def test_named_upsert_and_ledger_order_after_update(dialect):
+    statement = db.upsert("context_events", "id project_id query created_at", "id", named=True)
+    with db.connect() as conn:
+        for key in ("z", "a"):
+            conn.execute(statement, dict(id=key, project_id="p", query="query", created_at="now"))
+        conn.execute("UPDATE context_events SET query='updated' WHERE id='z'")
+    records = db.rows("SELECT * FROM context_events ORDER BY created_at,rowid")
+    assert [r["id"] for r in records] == ["z", "a"]
+    assert all("mw_sequence" not in r for r in records)
+
+
+def test_large_revision_number_after_upgrade(dialect):
+    with db.connect() as conn:
+        conn.execute("ALTER TABLE context_events DROP COLUMN github_pr_number")
+    db._initialized_paths.clear()
+    with db.connect() as conn:
+        conn.execute(
+            "INSERT INTO context_events(id,project_id,query,created_at,github_pr_number) VALUES ('c','p','question','now',?)",
+            (2**40,),
+        )
+    assert db.row("SELECT github_pr_number FROM context_events")["github_pr_number"] == 2**40
+
+
+def test_batch_execution_rolls_back_partial_writes(dialect):
+    statement = "INSERT INTO answer_activity VALUES (?,?)"
+    with db.connect() as conn:
+        cursor = conn.executemany(statement, [("a", "first"), ("b", "second")])
+        assert cursor.rowcount == 2
+    with pytest.raises(db.DATABASE_ERRORS), db.connect() as conn:
+        conn.executemany(statement, [("c", "third"), ("a", "duplicate")])
+    assert db.rows("SELECT id FROM answer_activity ORDER BY id") == [{"id": "a"}, {"id": "b"}]

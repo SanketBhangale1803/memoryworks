@@ -754,11 +754,11 @@ def julian_day(expression: str) -> str:
     return f"julianday({expression})"
 
 
-def upsert(table: str, columns: str, key: str, values: str = "") -> str:
+def upsert(table: str, columns: str, key: str, *, named: bool = False) -> str:
     """Replace a record by a declared unique key. Arguments are static SQL identifiers."""
     names = columns.split()
     keys = key.split()
-    placeholders = values or ",".join("?" for _ in names)
+    placeholders = ",".join(f":{name}" if named else "?" for name in names)
     body = f"INTO {table} ({','.join(names)}) VALUES ({placeholders})"
     if not database_url():
         return f"INSERT OR REPLACE {body}"
@@ -832,6 +832,17 @@ class PostgresConnection:
 
     def execute(self, sql, params=()):
         return self.raw.execute(_postgres_sql(sql), params)
+
+    def executemany(self, sql, params):
+        cursor = self.raw.cursor()
+        cursor.executemany(_postgres_sql(sql), params)
+        return cursor
+
+    def commit(self) -> None:
+        self.raw.commit()
+
+    def rollback(self) -> None:
+        self.raw.rollback()
 
 
 Connection = sqlite3.Connection | PostgresConnection
@@ -963,6 +974,8 @@ def _migrate_columns(conn: sqlite3.Connection | psycopg.Connection) -> None:
         columns = _columns(conn, table)
         for name, definition in additions.items():
             if name not in columns:
+                if isinstance(conn, psycopg.Connection):
+                    definition = _postgres_schema(definition)
                 conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {definition}")
     conn.execute(
         """CREATE UNIQUE INDEX IF NOT EXISTS idx_outcome_idempotency
@@ -1031,12 +1044,12 @@ def connect() -> Iterator[Connection]:
         conn.close()
 
 
-def rows(sql: str, params: tuple[Any, ...] = ()) -> list[dict[str, Any]]:
+def rows(sql: str, params: tuple[Any, ...] | dict[str, Any] = ()) -> list[dict[str, Any]]:
     with connect() as conn:
         return [dict(row) for row in conn.execute(sql, params).fetchall()]
 
 
-def row(sql: str, params: tuple[Any, ...] = ()) -> dict[str, Any] | None:
+def row(sql: str, params: tuple[Any, ...] | dict[str, Any] = ()) -> dict[str, Any] | None:
     result = rows(sql, params)
     return result[0] if result else None
 

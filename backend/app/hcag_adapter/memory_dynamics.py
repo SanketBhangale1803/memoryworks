@@ -75,7 +75,8 @@ def reinforce_memory(
         conn.execute(
             upsert(
                 "memory_dynamics",
-                "project_id source_id content_hash fast_weight slow_weight reinforcement_count first_seen_at last_reinforced_at updated_at",
+                "project_id source_id content_hash fast_weight slow_weight "
+                "reinforcement_count first_seen_at last_reinforced_at updated_at",
                 "project_id source_id content_hash",
             ),
             (

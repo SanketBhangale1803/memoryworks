@@ -78,7 +78,8 @@ class RunbookService:
             conn.execute(
                 upsert(
                     "runbooks",
-                    "id project_id runbook_key name description risk_level confidence yaml_path json_path payload_json created_at updated_at",
+                    "id project_id runbook_key name description risk_level confidence "
+                    "yaml_path json_path payload_json created_at updated_at",
                     "project_id runbook_key",
                 ),
                 (

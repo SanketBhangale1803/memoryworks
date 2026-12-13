@@ -81,7 +81,9 @@ class ProjectContextStore:
             conn.execute(
                 upsert(
                     "project_context_states",
-                    "project_id active_domain active_subdomain context_window active_service boundary_type query_type query_count last_query resolved_query created_at updated_at",
+                    "project_id active_domain active_subdomain context_window active_service "
+                    "boundary_type query_type query_count last_query resolved_query created_at "
+                    "updated_at",
                     "project_id",
                 ),
                 (
