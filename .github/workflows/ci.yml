@@ -104,9 +104,21 @@ jobs:
         run: python -m pytest tests -q
 
   postgres:
-    name: PostgreSQL 16 (application state)
+    name: PostgreSQL 16 (Redis ${{ matrix.redis }}, shard ${{ matrix.shard }})
+    strategy:
+      fail-fast: false
+      matrix:
+        redis: [false, true]
+        shard: [0, 1, 2]
     runs-on: ubuntu-latest
     services:
+      redis:
+        image: redis:7
+        ports:
+          - 6379/tcp
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s --health-timeout 5s --health-retries 10
       postgres:
         image: postgres:16
         env:
@@ -129,17 +141,20 @@ jobs:
           cache-dependency-path: |
             backend/requirements.txt
             backend/requirements-dev.txt
-      - run: pip install -r requirements-dev.txt
-      - name: Exercise the shared database API in isolated schemas
+      - run: pip install -r requirements-dev.txt pytest-xdist==3.6.1
+      - name: Run all backend tests in isolated schemas and key namespaces
         env:
           DATABASE_URL: postgresql://postgres@localhost:${{ job.services.postgres.ports['5432'] }}/memoryworks_test
           PYTHONPATH: tests
+          TEST_SHARD: ${{ matrix.shard }}
+          TEST_SHARDS: ${{ strategy.job-total }}
         run: |
-          python -m pytest -q --tb=short -p test_database_dialects \
-            tests/test_database_dialects.py tests/test_background_jobs.py \
-            tests/test_memory_work.py tests/test_belief_ledger.py \
-            tests/test_github_signal_webhooks.py tests/test_org_operations.py \
-            tests/test_mcp_oauth_consent.py
+          if [[ "${{ matrix.redis }}" == true ]]; then
+            export REDIS_URL="redis://localhost:${{ job.services.redis.ports['6379'] }}/0"
+          fi
+          export TEST_SHARDS=$((TEST_SHARDS / 2))
+          python -m pytest tests -q --tb=line -rN -n auto \
+            -p test_database_dialects -p test_shared_state
 
   redis:
     name: Redis 7 (shared state)

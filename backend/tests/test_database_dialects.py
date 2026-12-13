@@ -170,3 +170,12 @@ def test_batch_execution_rolls_back_partial_writes(dialect):
     with pytest.raises(db.DATABASE_ERRORS), db.connect() as conn:
         conn.executemany(statement, [("c", "third"), ("a", "duplicate")])
     assert db.rows("SELECT id FROM answer_activity ORDER BY id") == [{"id": "a"}, {"id": "b"}]
+
+
+def pytest_collection_modifyitems(config, items):
+    """Interleave heavy parametrized tests evenly across the CI runners."""
+    if "TEST_SHARD" in os.environ:
+        index = int(os.environ["TEST_SHARD"])
+        count = int(os.environ["TEST_SHARDS"])
+        assert 0 <= index < count
+        items[:] = items[index::count]
