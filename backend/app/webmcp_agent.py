@@ -689,9 +689,15 @@ def _query_all(sql: str, params: tuple = ()) -> list[dict[str, Any]]:
 
 
 class AgentSessionStore:
-    """In-memory run registry so the console can watch steps land live."""
+    """Run registry so the console can watch steps land live on any replica."""
+
+    _run_group = "webmcp-run"
 
     def __init__(self) -> None:
+        from app.core import shared_state
+
+        db = shared_state.client()
+        self._shared = shared_state.RedisRuns(db, self._run_group) if db is not None else None
         self._runs: dict[str, dict[str, Any]] = {}
         self._lock = threading.Lock()
 
@@ -701,24 +707,33 @@ class AgentSessionStore:
         # Random, not the clock: two runs started in the same millisecond got
         # the same id and their steps merged into one session.
         run_id = f"agtsess_{uuid4().hex[:20]}"
-        with self._lock:
-            self._runs[run_id] = {
-                "id": run_id,
-                "workspace_id": workspace_id,
-                "principal_id": principal_id,
-                "question": question,
-                "model": model_id,
-                "status": "running",
-                "steps": [],
-                "answer": "",
-                "memory_ids": [],
-                "proposal": None,
-                "error": "",
-                "started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-            }
+        record = {
+            "id": run_id,
+            "workspace_id": workspace_id,
+            "principal_id": principal_id,
+            "question": question,
+            "model": model_id,
+            "status": "running",
+            "steps": [],
+            "answer": "",
+            "memory_ids": [],
+            "proposal": None,
+            "error": "",
+            "started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        }
+        if self._shared:
+            self._shared.create(record)
+        else:
+            with self._lock:
+                self._runs[run_id] = record
         return run_id
 
     def get(self, run_id: str, workspace_id: str = "") -> dict[str, Any] | None:
+        if self._shared:
+            record = self._shared.get(run_id)
+            if record and (not workspace_id or record["workspace_id"] == workspace_id):
+                return record
+            return None
         with self._lock:
             record = self._runs.get(run_id)
             if not record:
@@ -730,12 +745,18 @@ class AgentSessionStore:
             return dict(record)
 
     def update(self, run_id: str, **fields: Any) -> None:
+        if self._shared:
+            self._shared.update(run_id, fields)
+            return
         with self._lock:
             record = self._runs.get(run_id)
             if record:
                 record.update(fields)
 
     def append_step(self, run_id: str, step: dict) -> None:
+        if self._shared:
+            self._shared.update(run_id, {}, step)
+            return
         with self._lock:
             record = self._runs.get(run_id)
             if record is not None:

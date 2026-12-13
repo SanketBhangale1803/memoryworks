@@ -140,3 +140,38 @@ jobs:
             tests/test_memory_work.py tests/test_belief_ledger.py \
             tests/test_github_signal_webhooks.py tests/test_org_operations.py \
             tests/test_mcp_oauth_consent.py
+
+  redis:
+    name: Redis 7 (shared state)
+    runs-on: ubuntu-latest
+    services:
+      redis:
+        image: redis:7
+        ports:
+          - 6379/tcp
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: |
+            backend/requirements.txt
+            backend/requirements-dev.txt
+      - run: pip install -r requirements-dev.txt
+      - name: Exercise independent clients sharing Redis
+        env:
+          REDIS_URL: redis://localhost:${{ job.services.redis.ports['6379'] }}/0
+          PYTHONPATH: tests
+        run: |
+          python -m pytest -q --tb=short -p test_shared_state \
+            tests/test_shared_state.py tests/test_llm_limits.py tests/test_model_failures.py \
+            tests/test_cancellation.py tests/test_webmcp_agent.py tests/test_org_operations.py \
+            tests/test_rate_limit_identity.py tests/test_scale_hardening.py \
+            tests/test_security_production_config.py

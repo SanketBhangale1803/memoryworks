@@ -144,5 +144,6 @@ Goal: failure and growth are contained.
 2. **Postgres behind `app/core/database.py`.** Opt in with `DATABASE_URL=postgresql://…`. SQLite remains the default.
    With writers paused, preview `python backend/scripts/sqlite_to_postgres.py PATH`
    against an empty Postgres database, then add `--apply` to copy and verify.
-3. **Redis for the process-local state** listed above. Then a second API
-   instance is safe.
+3. **Redis for shared state.** Opt in with the same `REDIS_URL` on each API and worker.
+   Leave it unset for local limits, runs and locks and database-backed answer activity.
+   With Redis, `GET /api/org/ask/{run_id}` also accepts `Accept: application/x-ndjson` to follow a run.
