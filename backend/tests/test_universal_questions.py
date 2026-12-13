@@ -168,3 +168,31 @@ def test_named_terms_skip_the_first_word_and_keep_identifiers():
     assert named_terms("What does HCAG_ACTIVATION do?") == ["HCAG_ACTIVATION"]
     assert named_terms("Who owns Payments? And what does Stripe do?") == ["Payments", "Stripe"]
     assert named_terms("Where is the rate limiter?") == []
+
+
+def test_short_names_the_sources_mention_are_found():
+    from app.retrieval.universal import universal_evidence_answer
+
+    evidence = [
+        _evidence(
+            "Launch channel decision",
+            "The launch update must be posted to Slack after QA signs off and mention M42.",
+            "c1",
+        )
+    ]
+    result = universal_evidence_answer(
+        "Post a Slack launch update about QA and migration M42.", evidence
+    )
+
+    assert not result["answer"].startswith("Nothing in the searched sources")
+
+
+def test_an_instruction_naming_where_to_act_is_not_refused():
+    from app.retrieval.universal import universal_evidence_answer
+
+    evidence = [
+        _evidence("Launch source", "The launch update must mention that QA approved R42.", "c1")
+    ]
+    result = universal_evidence_answer("Post a Slack update for release R42.", evidence)
+
+    assert not result["answer"].startswith("Nothing in the searched sources")

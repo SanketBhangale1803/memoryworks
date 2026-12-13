@@ -501,6 +501,26 @@ RISK_HEADING_TERMS = frozenset(
 _NAMED_RE = re.compile(r"(?<=[\s(\"'`])([A-Z][\w.-]*[\w])")
 
 
+_QUESTION_START = re.compile(
+    r"^\s*(?:what|which|who|whom|whose|when|where|why|how|is|are|was|were|do|does|did|"
+    r"can|could|should|would|will|has|have|had)\b",
+    re.I,
+)
+
+
+def is_question(query: str) -> bool:
+    return query.rstrip().endswith("?") or bool(_QUESTION_START.match(query))
+
+
+def _names(name: str, text: str) -> bool:
+    """True when ``text`` mentions ``name``. Short names ("QA", "CI") count too:
+    the term matcher skips words under three letters."""
+    lowered, wanted = text.casefold(), name.casefold()
+    return bool(re.search(rf"(?<!\w){re.escape(wanted)}(?!\w)", lowered)) or _matches(
+        wanted, lowered
+    )
+
+
 def named_terms(query: str) -> list[str]:
     """Names a question uses mid-sentence, in order, without duplicates."""
     found: dict[str, None] = {}
@@ -671,14 +691,17 @@ def universal_evidence_answer(query: str, evidence: list[GraphEvidence]) -> dict
     # A name the question uses that no source mentions ("Kubernetes" in a
     # project that never mentions it) means these sources are about something
     # else. Say so, keep the closest sources visible, and do not claim support.
-    unnamed = [
-        name
-        for name in named_terms(query)
-        if not any(
-            _matches(name.casefold(), f"{item.text} {item.source_title}".casefold())
-            for item in evidence
-        )
-    ]
+    # Only a question is about the names it uses: "Post a Slack update for R42"
+    # names where to act, and its sources need not mention Slack.
+    unnamed = (
+        [
+            name
+            for name in named_terms(query)
+            if not any(_names(name, f"{item.text} {item.source_title}") for item in evidence)
+        ]
+        if is_question(query)
+        else []
+    )
     if unnamed:
         answer_lines = [
             f"Nothing in the searched sources mentions {' or '.join(unnamed)}. "
