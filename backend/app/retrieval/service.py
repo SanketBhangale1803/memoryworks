@@ -654,10 +654,24 @@ class RetrievalService:
             selected_memories = []
         elif not selected_memories and not memory_grounding:
             evidence_source_ids = {str(item.metadata.get("source_id") or "") for item in evidence}
+            # A cited source can hold dozens of memories (a planning doc held 40);
+            # only those about what was asked belong with this answer. Ownership
+            # answers are already narrowed to ownership memories below, whose
+            # wording ("acme owns ...") need not echo the question's.
+            asked = (
+                set()
+                if intent in {"ownership", "entity_ownership"}
+                else set(memory_query_terms(query))
+            )
             selected_memories = [
                 memory
                 for memory in current_memories
                 if evidence_source_ids.intersection(memory.get("source_ids", []))
+                and (
+                    not asked
+                    or asked
+                    & memory_tokens(f"{memory.get('subject', '')} {memory.get('content', '')}")
+                )
             ]
         selected_memories = self._filter_memories_for_answer(intent, selected_memories)
         result.update(
