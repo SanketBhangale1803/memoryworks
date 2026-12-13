@@ -221,9 +221,9 @@ def test_approved_slack_work_posts_exact_visible_message_and_records_permalink(g
         workspace_id="ws_test",
         requested_by="Test operator",
     )
+    assert result["status"] == "awaiting_approval", result["context"]["answer"]
     action = next(step for step in result["steps"] if step["step_type"] == "connector_action")
 
-    assert result["status"] == "awaiting_approval"
     assert action["status"] == "pending_approval"
     assert action["approval_required"] == 1
     assert "*MemoryWorks project update*" in action["input"]["message"]
@@ -342,6 +342,7 @@ def test_failed_slack_post_is_visible_and_can_be_retried(graph):
         "Post a Slack update for release R42.",
         workspace_id="ws_test",
     )
+    assert result["status"] == "awaiting_approval", result["context"]["answer"]
     action = next(step for step in result["steps"] if step["step_type"] == "connector_action")
 
     class MissingScopeSlack:
@@ -378,6 +379,7 @@ def test_previously_approved_slack_handoff_can_post_after_upgrade(graph):
         "Post a Slack update for release R9.",
         workspace_id="ws_test",
     )
+    assert result["status"] == "awaiting_approval", result["context"]["answer"]
     action = next(step for step in result["steps"] if step["step_type"] == "connector_action")
     approved = work.resolve_step(result["id"], action["id"], True, "Test operator")
     assert approved["status"] == "ready_for_worker"
