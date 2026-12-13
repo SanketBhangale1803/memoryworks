@@ -10,7 +10,7 @@ from __future__ import annotations
 import re
 from typing import Any
 
-from app.core.database import connect, row, utcnow
+from app.core.database import connect, row, upsert, utcnow
 
 FOLLOW_UP_PATTERN = re.compile(
     r"\b(?:it|its|this|that|same|there|again|what about|and then)\b",
@@ -79,7 +79,11 @@ class ProjectContextStore:
         query_count = int(previous.get("query_count") or 0) + 1
         with connect() as conn:
             conn.execute(
-                "INSERT OR REPLACE INTO project_context_states VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                upsert(
+                    "project_context_states",
+                    "project_id active_domain active_subdomain context_window active_service boundary_type query_type query_count last_query resolved_query created_at updated_at",
+                    "project_id",
+                ),
                 (
                     project_id,
                     domain,

@@ -3,7 +3,6 @@ from __future__ import annotations
 import hashlib
 import hmac
 import smtplib
-import sqlite3
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from email.message import EmailMessage
@@ -14,7 +13,7 @@ from uuid import uuid4
 import jwt
 
 from app.core.config import settings
-from app.core.database import connect, new_id, row, rows, utcnow
+from app.core.database import Connection, connect, new_id, row, rows, upsert, utcnow
 
 DEFAULT_WORKSPACE_SLUG = "local"
 PUBLIC_DEMO_WORKSPACE_ID = "wsp_public_demo"
@@ -163,7 +162,7 @@ def _deterministic_demo_user_id(provider: str, external_id: str) -> str:
 
 
 def _hydrate_user(
-    conn: sqlite3.Connection,
+    conn: Connection,
     user_id: str,
     email: str,
     display_name: str,
@@ -342,7 +341,7 @@ def _hydrate_portable_session(token: str) -> dict[str, Any] | None:
 
 
 def _ensure_workspace_membership(
-    conn: sqlite3.Connection,
+    conn: Connection,
     workspace_id: str,
     workspace_name: str,
     user_id: str,
@@ -783,7 +782,11 @@ def invite_member(workspace_id: str, email: str, role: str = "member") -> dict[s
                 (user_id, email, email.split("@")[0], "invite", email, role, now, now),
             )
         conn.execute(
-            "INSERT OR REPLACE INTO workspace_members VALUES (?,?,?,?,?,?,?,?)",
+            upsert(
+                "workspace_members",
+                "id workspace_id user_id role status invited_email created_at updated_at",
+                "workspace_id user_id",
+            ),
             (new_id("mem"), workspace_id, user_id, role, "invited", email, now, now),
         )
     return {

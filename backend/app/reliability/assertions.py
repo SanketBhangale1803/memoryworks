@@ -13,7 +13,7 @@ from typing import Any
 
 from app.audit import AuditService
 from app.core.config import settings
-from app.core.database import connect, new_id, row, rows, utcnow
+from app.core.database import connect, new_id, row, rows, upsert, utcnow
 from app.graph.base import GraphStore
 
 ASSERTION_STATUSES = {
@@ -67,15 +67,12 @@ class OperationalAssertionService:
         }
         with connect() as conn:
             conn.execute(
-                """INSERT OR REPLACE INTO operational_assertions
-                (id,project_id,title,claim,subject_type,subject_id,environment_scope,status,confidence,trust_score,
-                 created_at,updated_at,last_verified_at,valid_from,valid_to,source_version,commit_sha,source_updated_at,
-                 verification_owner,verification_reason,evidence_json,affected_runbook_ids_json,
-                 affected_runbook_step_ids_json,approval_requirement,policy_status)
-                VALUES (:id,:project_id,:title,:claim,:subject_type,:subject_id,:environment_scope,:status,:confidence,:trust_score,
-                 :created_at,:updated_at,:last_verified_at,:valid_from,:valid_to,:source_version,:commit_sha,:source_updated_at,
-                 :verification_owner,:verification_reason,:evidence,:affected_runbook_ids,:affected_runbook_step_ids,
-                 :approval_requirement,:policy_status)""",
+                upsert(
+                    "operational_assertions",
+                    "id project_id title claim subject_type subject_id environment_scope status confidence trust_score created_at updated_at last_verified_at valid_from valid_to source_version commit_sha source_updated_at verification_owner verification_reason evidence_json affected_runbook_ids_json affected_runbook_step_ids_json approval_requirement policy_status",
+                    "id",
+                    ":id,:project_id,:title,:claim,:subject_type,:subject_id,:environment_scope,:status,:confidence,:trust_score,:created_at,:updated_at,:last_verified_at,:valid_from,:valid_to,:source_version,:commit_sha,:source_updated_at,:verification_owner,:verification_reason,:evidence,:affected_runbook_ids,:affected_runbook_step_ids,:approval_requirement,:policy_status",
+                ),
                 {
                     **record,
                     "evidence": json.dumps(evidence),

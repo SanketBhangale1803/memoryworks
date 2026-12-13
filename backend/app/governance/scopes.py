@@ -2,10 +2,9 @@ from __future__ import annotations
 
 import json
 from contextlib import nullcontext
-from sqlite3 import Connection
 from typing import Any
 
-from app.core.database import connect, new_id, row, rows, utcnow
+from app.core.database import Connection, connect, new_id, row, rows, utcnow
 
 
 class ScopeService:
@@ -24,7 +23,7 @@ class ScopeService:
         Apply these predicates before ORDER BY/LIMIT, including nested evidence.
         """
         if team_ids is None:
-            return "1", ()
+            return "1=1", ()
         marks = ",".join("?" for _ in team_ids) or "NULL"
         levels = "'write','owner'" if write else "'read','write','owner'"
         return (
@@ -49,7 +48,7 @@ class ScopeService:
         self, project: str, source: str, team_ids: list[str] | None
     ) -> tuple[str, tuple]:
         if team_ids is None:
-            return "1", ()
+            return "1=1", ()
         marks = ",".join("?" for _ in team_ids) or "NULL"
         return (
             f"(NOT EXISTS (SELECT 1 FROM source_scopes sv WHERE sv.project_id={project} "
@@ -61,7 +60,7 @@ class ScopeService:
 
     def memory_visibility_sql(self, memory: str, team_ids: list[str] | None) -> tuple[str, tuple]:
         if team_ids is None:
-            return "1", ()
+            return "1=1", ()
         marks = ",".join("?" for _ in team_ids) or "NULL"
         source_sql, source_params = self.source_visibility_sql(
             f"{memory}.project_id", "msource.value", team_ids
@@ -78,7 +77,7 @@ class ScopeService:
         self, references: str, team_ids: list[str] | None, project_ids: set[str] | None = None
     ) -> tuple[str, tuple]:
         if team_ids is None and project_ids is None:
-            return "1", ()
+            return "1=1", ()
         predicate, params = self.memory_visibility_sql("ref_memory", team_ids)
         project_sql, project_params = self.ids_sql("ref_memory.project_id", project_ids)
         return (
@@ -103,7 +102,7 @@ class ScopeService:
 
     def ingestion_job_visibility_sql(self, team_ids: list[str] | None) -> tuple[str, tuple]:
         if team_ids is None:
-            return "1", ()
+            return "1=1", ()
         marks = ",".join("?" for _ in team_ids) or "NULL"
         source = "json_extract(j.result_json,'$.source_id')"
         source_sql, source_params = self.source_visibility_sql("j.project_id", source, team_ids)
@@ -126,7 +125,7 @@ class ScopeService:
     ) -> tuple[str, tuple]:
         """Conservative boundary for saved aggregates without exact source provenance."""
         if team_ids is None:
-            return "1", ()
+            return "1=1", ()
         source_sql, params = self.source_visibility_sql(
             project, "aggregate_source.source_id", team_ids
         )
@@ -139,7 +138,7 @@ class ScopeService:
     @staticmethod
     def ids_sql(column: str, ids: set[str] | None) -> tuple[str, tuple]:
         if ids is None:
-            return "1", ()
+            return "1=1", ()
         values = sorted(ids)
         return f"{column} IN ({','.join('?' for _ in values) or 'NULL'})", tuple(values)
 

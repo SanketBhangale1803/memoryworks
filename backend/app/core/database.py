@@ -1,13 +1,18 @@
 from __future__ import annotations
 
 import json
+import os
+import re
 import sqlite3
 import time
 from collections.abc import Iterator
 from contextlib import closing, contextmanager
 from datetime import UTC, datetime
+from hashlib import sha256
 from typing import Any
 from uuid import uuid4
+
+import psycopg
 
 from .config import settings
 
@@ -20,7 +25,14 @@ def new_id(prefix: str) -> str:
     return f"{prefix}_{uuid4().hex[:20]}"
 
 
-SCHEMA = """
+_SQLITE_TRIGGER = """CREATE TRIGGER IF NOT EXISTS revoke_deleted_session AFTER DELETE ON sessions
+BEGIN
+  INSERT OR IGNORE INTO revoked_sessions(token_hash,revoked_at)
+  VALUES (OLD.token_hash,strftime('%Y-%m-%dT%H:%M:%f+00:00','now'));
+END;"""
+
+SCHEMA = (
+    """
 PRAGMA journal_mode=WAL;
 PRAGMA foreign_keys=ON;
 CREATE TABLE IF NOT EXISTS projects (
@@ -77,11 +89,9 @@ CREATE TABLE IF NOT EXISTS sessions (
 CREATE TABLE IF NOT EXISTS revoked_sessions (
   token_hash TEXT PRIMARY KEY, revoked_at TEXT NOT NULL
 );
-CREATE TRIGGER IF NOT EXISTS revoke_deleted_session AFTER DELETE ON sessions
-BEGIN
-  INSERT OR IGNORE INTO revoked_sessions(token_hash,revoked_at)
-  VALUES (OLD.token_hash,strftime('%Y-%m-%dT%H:%M:%f+00:00','now'));
-END;
+"""
+    + _SQLITE_TRIGGER
+    + """
 CREATE TABLE IF NOT EXISTS knowledge_items (
   id TEXT PRIMARY KEY, project_id TEXT NOT NULL, source_type TEXT NOT NULL,
   source_id TEXT NOT NULL, source_title TEXT NOT NULL, source_url TEXT NOT NULL,
@@ -111,6 +121,10 @@ CREATE TABLE IF NOT EXISTS connector_accounts (
   display_name TEXT NOT NULL, status TEXT NOT NULL, secret_encrypted TEXT NOT NULL,
   metadata_json TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
   UNIQUE(provider, external_id)
+);
+CREATE TABLE IF NOT EXISTS connector_auth_outcomes (
+  state TEXT PRIMARY KEY, workspace_id TEXT NOT NULL DEFAULT '', provider TEXT NOT NULL,
+  outcome TEXT NOT NULL, detail TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS oauth_states (
   state TEXT PRIMARY KEY, provider TEXT NOT NULL, expires_at TEXT NOT NULL, used_at TEXT
@@ -718,6 +732,173 @@ CREATE INDEX IF NOT EXISTS live_signals_issue_time
 CREATE INDEX IF NOT EXISTS live_signals_freshness
   ON live_signals(workspace_id,project_id,expires_at);
 """
+)
+
+
+def database_url() -> str:
+    url = os.environ.get("DATABASE_URL", "")
+    if url and not url.startswith(("postgresql://", "postgres://")):
+        raise ValueError("DATABASE_URL must be a PostgreSQL URL or unset")
+    return url
+
+
+def json_get(column: str, path: str) -> str:
+    """SQL fragment for the app's simple dotted paths. Column is trusted SQL."""
+    if not re.fullmatch(r"\$(?:\.\w+)+", path):
+        raise ValueError("Expected a dotted JSON path")
+    return f"json_extract({column},'{path}')"
+
+
+def julian_day(expression: str) -> str:
+    """Compare ISO timestamps with offsets using the same epoch on both stores."""
+    return f"julianday({expression})"
+
+
+def upsert(table: str, columns: str, key: str, values: str = "") -> str:
+    """Replace a record by a declared unique key. Arguments are static SQL identifiers."""
+    names = columns.split()
+    keys = key.split()
+    placeholders = values or ",".join("?" for _ in names)
+    body = f"INTO {table} ({','.join(names)}) VALUES ({placeholders})"
+    if not database_url():
+        return f"INSERT OR REPLACE {body}"
+    updates = ",".join(f"{c}=excluded.{c}" for c in names if c not in keys)
+    return f"INSERT {body} ON CONFLICT ({','.join(keys)}) DO UPDATE SET {updates}"
+
+
+def insert_ignore(sql: str) -> str:
+    return (
+        re.sub(r"^INSERT OR IGNORE\b", "INSERT", sql, flags=re.I).rstrip(";")
+        + " ON CONFLICT DO NOTHING"
+    )
+
+
+# psycopg client binding accepts repeated named parameters and untyped NULL
+# in predicates such as '? IS NULL'. Preserve quoted text and SQL comments.
+_SQL_TOKEN = re.compile(
+    r"""'(?:''|[^'])*'|"(?:""|[^"])*"|--[^\n]*|/\*.*?\*/|::|:(\w+)|\?|\b(?:rowid|like)\b|\bjson_each(?=\s*\()""",
+    re.S | re.I,
+)
+
+
+def _postgres_sql(sql: str) -> str:
+    sql = sql.strip()
+    if sql.upper() == "BEGIN IMMEDIATE":
+        # Serialize only operations explicitly requesting a writer reservation.
+        # A transaction-scoped lock releases on both commit and rollback.
+        return "SELECT pg_advisory_xact_lock(721804, 1)"
+    if sql.upper().startswith("INSERT OR IGNORE"):
+        sql = insert_ignore(sql)
+
+    def bind(match: re.Match[str]) -> str:
+        if match[1]:
+            return f"%({match[1]})s"
+        if match[0] == "?":
+            return "%s"
+        if match[0].lower() == "like":
+            return "ILIKE"
+        if match[0].lower() == "rowid":
+            return "mw_sequence"
+        if match[0].lower() == "json_each":
+            return "mw_json_each"
+        return match[0]
+
+    return _SQL_TOKEN.sub(bind, sql.replace("%", "%%"))
+
+
+class _Record(dict):
+    """sqlite3.Row supports positional and named access, including dict(row)."""
+
+    def __getitem__(self, key):
+        if isinstance(key, int):
+            return tuple(self.values())[key]
+        return super().__getitem__(key)
+
+
+def _record_factory(cursor):
+    names = [c.name for c in cursor.description or ()]
+
+    def make(values):
+        record = _Record(zip(names, values, strict=True))
+        record.pop("mw_sequence", None)
+        return record
+
+    return make
+
+
+class PostgresConnection:
+    def __init__(self, connection: psycopg.Connection):
+        self.raw = connection
+
+    def execute(self, sql, params=()):
+        return self.raw.execute(_postgres_sql(sql), params)
+
+
+Connection = sqlite3.Connection | PostgresConnection
+DATABASE_ERRORS = (sqlite3.Error, psycopg.Error)
+
+
+# JSON stays TEXT on disk and across the Python boundary. Array elements
+# are exposed as text (including objects for nested scope predicates).
+_PG_FUNCTIONS = """
+CREATE OR REPLACE FUNCTION mw_revoke_session() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  INSERT INTO revoked_sessions(token_hash,revoked_at)
+  VALUES (OLD.token_hash,to_char(clock_timestamp() AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"+00:00"'))
+  ON CONFLICT DO NOTHING;
+  RETURN OLD;
+END;
+$$;
+CREATE OR REPLACE TRIGGER revoke_deleted_session AFTER DELETE ON sessions
+FOR EACH ROW EXECUTE FUNCTION mw_revoke_session();
+
+CREATE OR REPLACE FUNCTION json_extract(doc text, path text)
+RETURNS text LANGUAGE sql IMMUTABLE STRICT AS $$
+  SELECT doc::jsonb #>> string_to_array(substr(path,3),'.')
+$$;
+CREATE OR REPLACE FUNCTION mw_json_each(doc text, path text DEFAULT '$')
+RETURNS TABLE(value text) LANGUAGE sql IMMUTABLE STRICT AS $$
+  SELECT jsonb_array_elements_text(
+    CASE WHEN path='$' THEN doc::jsonb ELSE json_extract(doc,path)::jsonb END)
+$$;
+CREATE OR REPLACE FUNCTION julianday(stamp text)
+RETURNS double precision LANGUAGE sql STABLE STRICT AS $$
+  SELECT extract(epoch FROM stamp::timestamptz)::double precision / 86400 + 2440587.5
+$$;
+"""
+
+
+def _postgres_schema(schema: str) -> str:
+    schema = schema.replace(_SQLITE_TRIGGER, "")
+    schema = re.sub(r"^PRAGMA .*?;", "", schema, flags=re.M)
+    schema = schema.replace(
+        "INTEGER PRIMARY KEY AUTOINCREMENT", "BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY"
+    )
+    return re.sub(r"\bREAL\b", "DOUBLE PRECISION", re.sub(r"\bINTEGER\b", "BIGINT", schema))
+
+
+def initialize_postgres(conn: psycopg.Connection) -> None:
+    conn.execute("SELECT pg_advisory_xact_lock(721804, 0)")
+    conn.execute(_postgres_schema(SCHEMA))
+    conn.execute(_PG_FUNCTIONS)
+    _migrate_columns(conn)
+    # Match SQLite's insertion-order tiebreaker even across UPDATE/VACUUM.
+    for table in ("context_events", "outcome_events"):
+        conn.execute(
+            f"ALTER TABLE {table} ADD COLUMN IF NOT EXISTS mw_sequence BIGINT GENERATED ALWAYS AS IDENTITY"
+        )
+
+
+def _columns(conn, table):
+    if isinstance(conn, sqlite3.Connection):
+        return {record[1] for record in conn.execute(f"PRAGMA table_info({table})")}
+    return {
+        record[0]
+        for record in conn.execute(
+            "SELECT column_name FROM information_schema.columns WHERE table_schema=current_schema() AND table_name=%s",
+            (table,),
+        )
+    }
 
 
 # Schema creation is expensive (a 600-line executescript plus PRAGMA introspection)
@@ -727,6 +908,13 @@ _initialized_paths: set[str] = set()
 
 
 def init_db() -> None:
+    if url := database_url():
+        key = sha256(url.encode()).hexdigest()
+        if key not in _initialized_paths:
+            with psycopg.connect(url) as conn:
+                initialize_postgres(conn)
+            _initialized_paths.add(key)
+        return
     db_path = settings.sqlite_path
     resolved = str(db_path.resolve())
     if resolved in _initialized_paths:
@@ -757,7 +945,7 @@ def init_db() -> None:
     raise last_error if last_error else RuntimeError("init_db failed")
 
 
-def _migrate_columns(conn: sqlite3.Connection) -> None:
+def _migrate_columns(conn: sqlite3.Connection | psycopg.Connection) -> None:
     for table, additions in (
         (
             "context_events",
@@ -772,7 +960,7 @@ def _migrate_columns(conn: sqlite3.Connection) -> None:
         ("mcp_refresh_tokens", {"grant_id": "TEXT NOT NULL DEFAULT ''"}),
         ("memory_work", {"worker": "TEXT NOT NULL DEFAULT ''"}),
     ):
-        columns = {record[1] for record in conn.execute(f"PRAGMA table_info({table})")}
+        columns = _columns(conn, table)
         for name, definition in additions.items():
             if name not in columns:
                 conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {definition}")
@@ -790,14 +978,10 @@ def _migrate_columns(conn: sqlite3.Connection) -> None:
         ON outcome_events(workspace_id, project_id, signal, idempotency_key)
         WHERE idempotency_key != ''"""
     )
-    session_columns = {
-        record[1] for record in conn.execute("PRAGMA table_info(sessions)").fetchall()
-    }
+    session_columns = _columns(conn, "sessions")
     if "workspace_id" not in session_columns:
         conn.execute("ALTER TABLE sessions ADD COLUMN workspace_id TEXT NOT NULL DEFAULT ''")
-    envelope_columns = {
-        record[1] for record in conn.execute("PRAGMA table_info(context_envelopes)").fetchall()
-    }
+    envelope_columns = _columns(conn, "context_envelopes")
     if "compiled_context_json" not in envelope_columns:
         conn.execute(
             "ALTER TABLE context_envelopes "
@@ -811,16 +995,12 @@ def _migrate_columns(conn: sqlite3.Connection) -> None:
     # CREATE TABLE IF NOT EXISTS is a no-op once a table exists, so a column
     # added to the schema above never reaches a database that already has it.
     # Tests run on fresh files and cannot catch this; only a real deployment can.
-    run_columns = {
-        record[1] for record in conn.execute("PRAGMA table_info(execution_runs)").fetchall()
-    }
+    run_columns = _columns(conn, "execution_runs")
     if run_columns and "skill_ids_json" not in run_columns:
         conn.execute(
             "ALTER TABLE execution_runs ADD COLUMN skill_ids_json TEXT NOT NULL DEFAULT '[]'"
         )
-    job_columns = {
-        record[1] for record in conn.execute("PRAGMA table_info(ingestion_jobs)").fetchall()
-    }
+    job_columns = _columns(conn, "ingestion_jobs")
     if job_columns and "result_json" not in job_columns:
         conn.execute("ALTER TABLE ingestion_jobs ADD COLUMN result_json TEXT NOT NULL DEFAULT '{}'")
     if job_columns and "team_ids_json" not in job_columns:
@@ -828,8 +1008,14 @@ def _migrate_columns(conn: sqlite3.Connection) -> None:
 
 
 @contextmanager
-def connect() -> Iterator[sqlite3.Connection]:
+def connect() -> Iterator[Connection]:
     init_db()
+    if url := database_url():
+        with psycopg.connect(
+            url, cursor_factory=psycopg.ClientCursor, row_factory=_record_factory
+        ) as raw:
+            yield PostgresConnection(raw)
+        return
     conn = sqlite3.connect(settings.sqlite_path, timeout=30.0)
     conn.row_factory = sqlite3.Row
     # WAL allows concurrent readers alongside one writer; NORMAL is the durable

@@ -2,10 +2,9 @@
 
 import json
 import logging
-import sqlite3
 from typing import Any
 
-from app.core.database import connect, row
+from app.core.database import DATABASE_ERRORS, connect, row
 from app.webmcp_agent import AgentSessionStore
 
 logger = logging.getLogger(__name__)
@@ -39,7 +38,7 @@ class OrgAgentSessionStore(AgentSessionStore):
                         "INSERT INTO org_agent_sessions (id,workspace_id,session_json) VALUES (?,?,?)",
                         (run_id, finished["workspace_id"], json.dumps(finished, default=str)),
                     )
-            except sqlite3.Error:
+            except DATABASE_ERRORS:
                 logger.exception("Could not persist org agent session %s", run_id)
                 self._runs[run_id] = finished
             else:

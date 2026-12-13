@@ -2,12 +2,11 @@ from __future__ import annotations
 
 import json
 import re
-import sqlite3
 from contextlib import nullcontext
 from typing import Any
 
 from app.audit import AuditService
-from app.core.database import connect, decode, new_id, row, rows, utcnow
+from app.core.database import Connection, connect, decode, new_id, row, rows, utcnow
 from app.governance.scopes import ScopeService
 from app.memory.brain import CompanyBrainService
 from app.retrieval import RetrievalService
@@ -938,7 +937,7 @@ class MemoryWorkService:
         summary: str,
         payload: dict[str, Any],
         *,
-        conn: sqlite3.Connection | None = None,
+        conn: Connection | None = None,
     ) -> None:
         with connect() if conn is None else nullcontext(conn) as event_conn:
             event_conn.execute(

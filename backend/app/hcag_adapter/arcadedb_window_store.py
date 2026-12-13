@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from app.core.database import row, utcnow
+from app.core.database import json_get, row, utcnow
 from app.graph.base import GraphStore
 
 
@@ -27,8 +27,8 @@ class ArcadeDBWindowStore:
     def _item_count(project_id: str, domain: str, subdomain: str) -> int:
         result = row(
             "SELECT COUNT(*) value FROM knowledge_items WHERE project_id=? "
-            "AND json_extract(metadata_json, '$.hcag.domain')=? "
-            "AND json_extract(metadata_json, '$.hcag.subdomain')=?",
+            f"AND {json_get('metadata_json', '$.hcag.domain')}=? "
+            f"AND {json_get('metadata_json', '$.hcag.subdomain')}=?",
             (project_id, domain, subdomain),
         )
         return int((result or {}).get("value") or 0)
