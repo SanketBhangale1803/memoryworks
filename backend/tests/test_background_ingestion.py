@@ -8,8 +8,6 @@ guard against two ingestions colliding, and ArcadeDB conflict retries.
 
 from __future__ import annotations
 
-import sqlite3
-
 import pytest
 from fastapi.testclient import TestClient
 
@@ -138,11 +136,9 @@ def test_a_second_request_joins_the_running_ingestion(graph, tmp_path):
     assert count["n"] == 1
 
 
-def test_existing_job_tables_gain_the_result_column(tmp_path, monkeypatch):
-    path = tmp_path / "old.db"
-    with sqlite3.connect(path) as conn:
-        conn.execute(
-            """
+def test_existing_job_tables_gain_the_result_column(graph, legacy_database):
+    with legacy_database(
+        """
             CREATE TABLE ingestion_jobs (
               id TEXT PRIMARY KEY, project_id TEXT, workspace_id TEXT, source TEXT NOT NULL,
               source_ref TEXT NOT NULL, status TEXT NOT NULL, progress INTEGER NOT NULL DEFAULT 0,
@@ -156,13 +152,10 @@ def test_existing_job_tables_gain_the_result_column(tmp_path, monkeypatch):
               completed_at TEXT
             )
             """
-        )
-    monkeypatch.setattr(settings, "sqlite_path", path)
-
+    ):
+        pass
     with connect() as conn:
-        columns = {record[1] for record in conn.execute("PRAGMA table_info(ingestion_jobs)")}
-
-    assert "result_json" in columns
+        assert conn.execute("SELECT result_json FROM ingestion_jobs").fetchall() == []
 
 
 class _Response:

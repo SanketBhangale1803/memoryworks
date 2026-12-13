@@ -1,11 +1,10 @@
 from __future__ import annotations
 
-import sqlite3
 import threading
 
 import pytest
 
-from app.core.database import _initialized_paths, connect, init_db, new_id, row, rows, utcnow
+from app.core.database import connect, database_url, init_db, new_id, row, rows, utcnow
 from app.memory.company import CompanyMemoryService
 from app.orgops.signals import SignalService, signal_fingerprint
 
@@ -378,21 +377,15 @@ def test_workspace_only_signal_uses_null_project(graph):
     assert [i["id"] for i in listed] == [res["issue_id"]]
 
 
-def test_existing_database_upgrade_is_additive_and_idempotent(graph, tmp_path):
-    from app.core.config import settings
+def test_existing_database_upgrade_is_additive_and_idempotent(graph, legacy_database, monkeypatch):
+    import app.core.database as db
 
-    legacy_path = tmp_path / "legacy.db"
     now = utcnow()
-    with sqlite3.connect(legacy_path) as conn:
-        conn.execute(
-            "CREATE TABLE workspaces (id TEXT PRIMARY KEY, name TEXT NOT NULL, slug TEXT NOT NULL UNIQUE, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)"
-        )
-        conn.execute(
-            "CREATE TABLE projects (id TEXT PRIMARY KEY, name TEXT NOT NULL, repository TEXT NOT NULL DEFAULT '', status TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)"
-        )
-        conn.execute(
-            "CREATE TABLE workspace_projects (workspace_id TEXT NOT NULL, project_id TEXT NOT NULL, PRIMARY KEY(workspace_id, project_id))"
-        )
+    with legacy_database(
+        """CREATE TABLE workspaces (id TEXT PRIMARY KEY, name TEXT NOT NULL, slug TEXT NOT NULL UNIQUE, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+CREATE TABLE projects (id TEXT PRIMARY KEY, name TEXT NOT NULL, repository TEXT NOT NULL DEFAULT '', status TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+CREATE TABLE workspace_projects (workspace_id TEXT NOT NULL, project_id TEXT NOT NULL, PRIMARY KEY(workspace_id, project_id))"""
+    ) as conn:
         conn.execute(
             "INSERT INTO workspaces VALUES (?,?,?,?,?)",
             ("wsp_legacy", "Legacy", "legacy", now, now),
@@ -402,41 +395,33 @@ def test_existing_database_upgrade_is_additive_and_idempotent(graph, tmp_path):
             ("prj_legacy", "LegacyProj", "acme/legacy", "ready", now, now),
         )
         conn.execute("INSERT INTO workspace_projects VALUES (?,?)", ("wsp_legacy", "prj_legacy"))
-        conn.commit()
-    old_sqlite = settings.sqlite_path
-    settings.sqlite_path = legacy_path
-    try:
-        resolved = str(legacy_path.resolve())
-        _initialized_paths.discard(resolved)
-        init_db()
-        _initialized_paths.discard(resolved)
-        init_db()
-        with sqlite3.connect(legacy_path) as conn:
-            conn.row_factory = sqlite3.Row
-            tables = {
-                r[0]
-                for r in conn.execute(
-                    "SELECT name FROM sqlite_master WHERE type='table'"
-                ).fetchall()
-            }
-            assert "live_issues" in tables
-            assert "live_signals" in tables
-            idx = {
-                r[0]
-                for r in conn.execute(
-                    "SELECT name FROM sqlite_master WHERE type='index'"
-                ).fetchall()
-            }
-            assert "live_issues_scope_status" in idx
-            assert "live_signals_issue_time" in idx
-            assert "live_signals_freshness" in idx
-            ws = dict(conn.execute("SELECT * FROM workspaces WHERE id='wsp_legacy'").fetchone())
-            assert ws["name"] == "Legacy"
-            pr = dict(conn.execute("SELECT * FROM projects WHERE id='prj_legacy'").fetchone())
-            assert pr["repository"] == "acme/legacy"
-    finally:
-        settings.sqlite_path = old_sqlite
-        _initialized_paths.discard(str(legacy_path.resolve()))
+
+    monkeypatch.setattr(db, "_initialized_paths", set())
+    init_db()
+    db._initialized_paths.clear()
+    init_db()
+    with connect() as conn:
+        for table in ("live_issues", "live_signals"):
+            assert conn.execute(f"SELECT * FROM {table}").fetchall() == []
+        indexes = (
+            "SELECT indexname FROM pg_indexes WHERE schemaname=current_schema()"
+            if database_url()
+            else "SELECT name FROM sqlite_master WHERE type='index'"
+        )
+        idx = {r[0] for r in conn.execute(indexes)}
+        assert {
+            "live_issues_scope_status",
+            "live_signals_issue_time",
+            "live_signals_freshness",
+        } <= idx
+        assert (
+            conn.execute("SELECT name FROM workspaces WHERE id='wsp_legacy'").fetchone()[0]
+            == "Legacy"
+        )
+        assert (
+            conn.execute("SELECT repository FROM projects WHERE id='prj_legacy'").fetchone()[0]
+            == "acme/legacy"
+        )
 
 
 def _team(workspace_id, name):

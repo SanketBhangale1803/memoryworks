@@ -109,7 +109,7 @@ jobs:
       fail-fast: false
       matrix:
         redis: [false, true]
-        shard: [0, 1, 2]
+        shard: [1/4, 2/4, 3/4, 4/4]
     runs-on: ubuntu-latest
     services:
       redis:
@@ -146,15 +146,12 @@ jobs:
         env:
           DATABASE_URL: postgresql://postgres@localhost:${{ job.services.postgres.ports['5432'] }}/memoryworks_test
           PYTHONPATH: tests
-          TEST_SHARD: ${{ matrix.shard }}
-          TEST_SHARDS: ${{ strategy.job-total }}
+          MW_TEST_SHARD: ${{ matrix.shard }}
         run: |
           if [[ "${{ matrix.redis }}" == true ]]; then
             export REDIS_URL="redis://localhost:${{ job.services.redis.ports['6379'] }}/0"
           fi
-          export TEST_SHARDS=$((TEST_SHARDS / 2))
-          python -m pytest tests -q --tb=line -rN -n auto \
-            -p test_database_dialects -p test_shared_state
+          python -m pytest tests -q --tb=short -n auto -p test_shared_state
 
   redis:
     name: Redis 7 (shared state)

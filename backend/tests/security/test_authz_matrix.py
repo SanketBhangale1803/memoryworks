@@ -40,7 +40,7 @@ from app.auth.mcp_oauth import issue_access_token, register_mcp_client
 from app.auth.middleware import PUBLIC_API_PATHS
 from app.auth.vault import OAuthTokenVault
 from app.core.config import settings
-from app.core.database import connect, new_id, row, utcnow
+from app.core.database import PostgresConnection, connect, new_id, row, utcnow
 from app.governance.scopes import ScopeService
 from app.main import app
 from app.outcomes import record_context
@@ -127,12 +127,25 @@ SNAPSHOT_TABLES = (
 
 
 def _insert(table: str, **values: Any) -> str:
-    """Seed real SQLite records using their current required-column contract."""
+    """Seed real records using their current required-column contract."""
     now = utcnow()
     with connect() as conn:
-        for col in conn.execute(f"PRAGMA table_info({table})").fetchall():
-            name, typ, required, default = col[1], col[2], col[3], col[4]
-            if name in values or not required or default is not None:
+        if isinstance(conn, PostgresConnection):
+            columns_info = conn.execute(
+                """SELECT attname, format_type(atttypid, atttypmod) AS kind
+                   FROM pg_attribute WHERE attrelid = ?::regclass AND attnum > 0
+                   AND NOT attisdropped AND attnotnull AND NOT atthasdef AND attidentity = ''""",
+                (table,),
+            )
+            required_columns = [(col[0], col[1]) for col in columns_info]
+        else:
+            required_columns = [
+                (col[1], col[2])
+                for col in conn.execute(f"PRAGMA table_info({table})")
+                if col[3] and col[4] is None
+            ]
+        for name, typ in required_columns:
+            if name in values:
                 continue
             if name.endswith("_at") or name in {"last_verified", "valid_from", "requested_at"}:
                 values[name] = now
@@ -155,7 +168,7 @@ def _insert(table: str, **values: Any) -> str:
                     )
                     else "{}"
                 )
-            elif typ in {"INTEGER", "REAL"}:
+            elif typ in {"INTEGER", "REAL", "bigint", "double precision"}:
                 values[name] = 0
             else:
                 values[name] = "audit-fixture"
