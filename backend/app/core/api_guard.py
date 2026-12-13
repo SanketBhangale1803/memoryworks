@@ -1,23 +1,22 @@
-"""Process-local API guard: request-body caps and sliding-window rate limits.
-
-This is deliberately cheap and dependency-free. Behind a load balancer the
-budget is per instance, which still caps the damage one runaway client can do
-to a single worker; the durable connector queue has its own per-provider
-pacing, so this layer only exists to shed abuse before it reaches handlers.
-"""
+"""API body caps, rate limiting and cross-replica stream recovery."""
 
 from __future__ import annotations
 
 import hashlib
 import hmac
+import json
+import re
 import time
 from collections import defaultdict, deque
 from urllib.parse import quote
 
+from starlette.concurrency import run_in_threadpool
+from starlette.datastructures import Headers
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
-from starlette.responses import JSONResponse, Response
+from starlette.responses import JSONResponse, Response, StreamingResponse
 
+from app.core import shared_state
 from app.core.config import settings
 
 # Paths excluded from rate limiting: cheap health/config surfaces that
@@ -74,7 +73,10 @@ class SlidingWindowLimiter:
 class APIGuardMiddleware(BaseHTTPMiddleware):
     def __init__(self, app):  # noqa: ANN001
         super().__init__(app)
-        self._limiter = SlidingWindowLimiter()
+        self._db = shared_state.client()
+        self._limiter = (
+            shared_state.RedisWindow(self._db) if self._db is not None else SlidingWindowLimiter()
+        )
 
     async def dispatch(self, request: Request, call_next) -> Response:  # noqa: ANN001
         path = request.url.path
@@ -119,14 +121,55 @@ class APIGuardMiddleware(BaseHTTPMiddleware):
                     if identity.startswith("ip:")
                     else settings.api_rate_limit_per_minute
                 )
-            allowed, retry_after = self._limiter.check(identity, limit, 60)
+            if self._db is None:
+                allowed, retry_after = self._limiter.check(identity, limit, 60)
+            else:
+                try:
+                    allowed, retry_after = await run_in_threadpool(
+                        self._limiter.check, identity, limit, 60
+                    )
+                except shared_state.RedisError:
+                    return JSONResponse({"detail": "Rate limiter unavailable"}, status_code=503)
             if not allowed:
                 return JSONResponse(
                     {"detail": "Rate limit exceeded; slow down and retry"},
                     status_code=429,
                     headers={"Retry-After": str(retry_after)},
                 )
-        return await call_next(request)
+        response = await call_next(request)
+        # Only extend successful route responses. The auth boundary and
+        # workspace/owner checks must run before streaming any run data.
+        if self._db is None or response.status_code != 200:
+            return response
+        if (
+            request.method == "GET"
+            and re.fullmatch(r"/api/org/ask/[^/]+", path)
+            and "application/x-ndjson" in request.headers.get("accept", "")
+        ):
+            from app.api.org_routes import org_sessions
+
+            record = json.loads(b"".join([part async for part in response.body_iterator]))
+            return StreamingResponse(
+                org_sessions.events(record),
+                media_type="application/x-ndjson",
+                headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"},
+            )
+        if request.method == "POST" and (
+            match := re.fullmatch(r"/api/(?:org/ask|ask/stream)/([^/]+)/cancel", path)
+        ):
+            from app.api.routes import _authenticate
+
+            result = json.loads(b"".join([part async for part in response.body_iterator]))
+            if not result["cancelled"]:
+                # The auth middleware also normalizes cookie sessions in scope.
+                principal = await run_in_threadpool(
+                    _authenticate, Headers(scope=request.scope).get("authorization")
+                )
+                result["cancelled"] = await run_in_threadpool(
+                    shared_state.request_stop, self._db, match[1], str(principal["id"])
+                )
+            return JSONResponse(result)
+        return response
 
     @staticmethod
     def _credential(request: Request) -> tuple[str, str]:

@@ -11,7 +11,7 @@ import time
 from contextlib import suppress
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from threading import Lock, Thread
+from threading import Thread
 from typing import Any
 from urllib.parse import urlencode, urlparse
 
@@ -77,7 +77,7 @@ from app.connectors.slack import SlackConnector
 from app.connectors.status import record_auth_outcome
 from app.connectors.stubs.registry import connector_catalog as product_connector_catalog
 from app.connectors.sync import SyncEngine
-from app.core import answer_runs, streams
+from app.core import answer_runs, shared_state, streams
 from app.core.config import settings
 from app.core.database import connect, decode, new_id, row, rows, utcnow
 from app.execution import ExecutionError, available_executors
@@ -1576,7 +1576,7 @@ def semantic_change_detail(event_id: str, authorization: str | None = Header(def
 
 # Repository ingestions run one at a time: two at once collide on the clone
 # directory and on ArcadeDB pages, and one of them fails.
-_REPOSITORY_INGEST_LOCK = Lock()
+_REPOSITORY_INGEST_LOCK = shared_state.repository_lock()
 # A "running" job older than this is assumed dead (the process restarted
 # mid-ingestion) rather than joined.
 _RUNNING_JOB_REUSE_WINDOW = timedelta(hours=1)

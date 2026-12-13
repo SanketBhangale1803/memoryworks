@@ -5,7 +5,7 @@ someone waits. Answers register here, and background imports pause between
 files while any answer is in progress (up to a limit, so a steady stream of
 questions cannot stall an import forever).
 
-The register is a table in the shared database, not process memory, because
+The register uses Redis when configured, otherwise the shared database, because
 imports usually run in another process (``python -m app.worker``) from the API
 that answers. A row older than ``STALE_AFTER`` is ignored: an answer whose
 process died must not hold imports back.
@@ -18,6 +18,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager, suppress
 from datetime import UTC, datetime, timedelta
 
+from app.core import shared_state
 from app.core.database import connect, new_id, row, utcnow
 
 STALE_AFTER = timedelta(minutes=10)
@@ -26,6 +27,17 @@ POLL_SECONDS = 0.25
 
 @contextmanager
 def answering() -> Iterator[None]:
+    db = shared_state.client()
+    if db is not None:
+        lease = shared_state.Lease(db, "answers", int(STALE_AFTER.total_seconds() * 1000))
+        with suppress(shared_state.RedisError):
+            lease.acquire(capacity=2**31 - 1)
+        try:
+            yield
+        finally:
+            with suppress(shared_state.RedisError):
+                lease.release()
+        return
     token = new_id("answer")
     # Registering is best-effort: a locked database must never fail an answer.
     with suppress(Exception), connect() as conn:
@@ -38,6 +50,9 @@ def answering() -> Iterator[None]:
 
 
 def answers_in_progress() -> int:
+    db = shared_state.client()
+    if db is not None:
+        return shared_state.active_answers(db)
     cutoff = (datetime.now(UTC) - STALE_AFTER).isoformat()
     found = row("SELECT COUNT(*) AS n FROM answer_activity WHERE started_at>=?", (cutoff,))
     return int((found or {}).get("n") or 0)
