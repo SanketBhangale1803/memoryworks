@@ -15,6 +15,8 @@ logger = logging.getLogger(__name__)
 
 
 class OrgAgentSessionStore(AgentSessionStore):
+    _run_group = "org-run"
+
     def get(self, run_id: str, workspace_id: str = "") -> dict[str, Any] | None:
         if not workspace_id:
             return None

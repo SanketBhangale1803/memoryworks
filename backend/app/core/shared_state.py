@@ -174,18 +174,19 @@ def active_answers(db: Redis) -> int:
 class RedisRuns:
     """One expiring JSON snapshot per run. WATCH preserves concurrent step appends."""
 
-    def __init__(self, db: Redis):
+    def __init__(self, db: Redis, group: str = "run"):
         self.db = db
+        self.group = group
 
     def create(self, record):
-        self.db.set(key("run", record["id"]), json.dumps(record), ex=RUN_TTL)
+        self.db.set(key(self.group, record["id"]), json.dumps(record), ex=RUN_TTL)
 
     def get(self, run_id):
-        data = self.db.get(key("run", run_id))
+        data = self.db.get(key(self.group, run_id))
         return json.loads(data) if data else None
 
     def update(self, run_id, fields, step=None):
-        name = key("run", run_id)
+        name = key(self.group, run_id)
 
         def change(pipe):
             data = pipe.get(name)
@@ -273,7 +274,7 @@ class TaskBudget:
         self.db.set(self.name, json.dumps(initial), nx=True, ex=RUN_TTL + int(seconds))
         return self.change()
 
-    def change(self, *, reserve=False, model="", usage=None):
+    def change(self, *, cap=None, model="", usage=None):
         def update(pipe):
             raw = pipe.get(self.name)
             if not raw:
@@ -281,15 +282,15 @@ class TaskBudget:
             state = json.loads(raw)
             now, micros = pipe.time()
             remaining = state["deadline"] - now - micros / 1e6
-            if reserve:
-                if state["calls"] >= state["max_calls"] or remaining <= 1:
+            if cap is not None:
+                if state["calls"] >= min(cap, state["max_calls"]) or remaining <= 1:
                     return None, remaining
                 state["calls"] += 1
             if model and model not in state["models"]:
                 state["models"].append(model)
             for key_, value in (usage or {}).items():
                 state["usage"][key_] = state["usage"].get(key_, 0) + int(value or 0)
-            if reserve or usage or model:
+            if cap is not None or usage or model:
                 pipe.multi()
                 pipe.set(self.name, json.dumps(state), keepttl=True)
             return state, remaining

@@ -18,6 +18,7 @@ from app.core.api_guard import APIGuardMiddleware
 from app.core.config import settings
 from app.llm import limits
 from app.orgops.sessions import OrgAgentSessionStore
+from app.webmcp_agent import AgentSessionStore
 
 
 @pytest.fixture(autouse=True)
@@ -96,6 +97,22 @@ def test_budget_resume_does_not_replenish_calls_time_or_usage(replicas, monkeypa
             resumed.reserve_call()
     with limits.llm_budget(30, 1, task_id="other") as other:
         other.reserve_call()
+
+
+def test_resumed_budget_respects_tighter_local_limits(replicas, monkeypatch):
+    with limits.llm_budget(60, 5, task_id="answer") as original:
+        original.reserve_call()
+    monkeypatch.setattr(shared_state, "client", lambda: replicas[1])
+    with (
+        limits.llm_budget(0.5, 5, task_id="answer") as resumed,
+        pytest.raises(limits.LLMUnavailable, match="time"),
+    ):
+        resumed.reserve_call()
+    with (
+        limits.llm_budget(60, 1, task_id="answer") as resumed,
+        pytest.raises(limits.LLMUnavailable, match="model calls"),
+    ):
+        resumed.reserve_call()
 
 
 def test_api_window_preserves_retry_after(replicas, monkeypatch):
@@ -188,6 +205,7 @@ def test_other_instance_polls_streams_and_stops_authorized_run(graph, monkeypatc
     reader = OrgAgentSessionStore()
     monkeypatch.setattr(org_routes, "org_sessions", reader)
     assert reader.get(rid, "other") is None
+    assert AgentSessionStore().get(rid, workspace) is None
     app = FastAPI()
     app.add_middleware(AuthenticationBoundaryMiddleware)
     app.add_middleware(APIGuardMiddleware)
@@ -218,5 +236,5 @@ def test_other_instance_polls_streams_and_stops_authorized_run(graph, monkeypatc
         "step",
         "cancelled",
     ]
-    b.delete(shared_state.key("run", rid))
+    b.delete(shared_state.key("org-run", rid))
     assert reader.get(rid, workspace)["status"] == "cancelled"

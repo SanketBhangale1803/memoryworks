@@ -104,7 +104,7 @@ class LLMBudget:
                 raise LLMUnavailable("This task's time for model calls has run out.")
             raise LLMUnavailable(f"This task already made {self.max_calls} model calls.")
         self.deadline = min(self.deadline, time.monotonic() + remaining)
-        self.max_calls = state["max_calls"]
+        self.max_calls = min(self.max_calls, state["max_calls"])
         self.calls = state["calls"]
         self.usage = state["usage"]
         self.models = set(state["models"])
@@ -129,13 +129,13 @@ class LLMBudget:
         if self.parent:
             self.parent.reserve_call()
         with self._lock:
-            if self._shared:
-                self._sync(self._shared.change(reserve=True))
-                return
             if self.calls >= self.max_calls:
                 raise LLMUnavailable(f"This task already made {self.max_calls} model calls.")
             if self.remaining_seconds() <= 1:
                 raise LLMUnavailable("This task's time for model calls has run out.")
+            if self._shared:
+                self._sync(self._shared.change(cap=self.max_calls))
+                return
             self.calls += 1
 
 

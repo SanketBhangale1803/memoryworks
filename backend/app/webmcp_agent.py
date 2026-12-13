@@ -691,11 +691,13 @@ def _query_all(sql: str, params: tuple = ()) -> list[dict[str, Any]]:
 class AgentSessionStore:
     """Run registry so the console can watch steps land live on any replica."""
 
+    _run_group = "webmcp-run"
+
     def __init__(self) -> None:
         from app.core import shared_state
 
         db = shared_state.client()
-        self._shared = shared_state.RedisRuns(db) if db is not None else None
+        self._shared = shared_state.RedisRuns(db, self._run_group) if db is not None else None
         self._runs: dict[str, dict[str, Any]] = {}
         self._lock = threading.Lock()
 
