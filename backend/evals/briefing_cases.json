@@ -178,6 +178,71 @@
       "must_surface": ["doc:adr-014-ledger-writes"],
       "must_not_surface": [],
       "expect_approval": true
+    },
+    {
+      "id": "rejected-approach",
+      "gap": "repeated mistake",
+      "task": "Cache fraud scores in memcached to speed up fraud-engine",
+      "service": "fraud-engine",
+      "must_surface": [],
+      "must_not_surface": [],
+      "must_surface_attempts": ["reject_memcached_score_cache"],
+      "must_not_surface_attempts": ["ship_invoice_pdf_renderer"],
+      "expect_approval": true
+    },
+    {
+      "id": "earlier-work-renamed",
+      "gap": "repeated work",
+      "task": "Render PDF invoices on the server",
+      "service": "",
+      "must_surface": [],
+      "must_not_surface": [],
+      "must_surface_attempts": ["ship_invoice_pdf_renderer"],
+      "must_not_surface_attempts": ["reject_memcached_score_cache", "tune_score_batching"],
+      "expect_approval": false
+    },
+    {
+      "id": "unrelated-attempts",
+      "gap": "honest absence",
+      "task": "Improve the onboarding email copy",
+      "service": "",
+      "must_surface": [],
+      "must_not_surface": [],
+      "must_not_surface_attempts": [
+        "reject_memcached_score_cache",
+        "tune_score_batching",
+        "ship_invoice_pdf_renderer"
+      ],
+      "expect_approval": false
+    }
+  ],
+  "history": [
+    {
+      "task": "[GPT] Improve fraud-engine latency under checkout load",
+      "service": "fraud-engine",
+      "reports": [
+        {
+          "action": "reject_memcached_score_cache",
+          "outcome": "failed",
+          "reason": "Cached fraud scores went stale within seconds and let blocked cards through."
+        },
+        {
+          "action": "tune_score_batching",
+          "outcome": "succeeded",
+          "reason": "Batching model calls halved p95 latency."
+        }
+      ]
+    },
+    {
+      "task": "[DeepSeek] Generate invoice PDFs server side",
+      "service": "",
+      "reports": [
+        {
+          "action": "ship_invoice_pdf_renderer",
+          "outcome": "succeeded",
+          "reason": "Replaced the browser print path."
+        }
+      ]
     }
   ]
 }

@@ -660,6 +660,18 @@ them, and outcomes are a closed vocabulary because reward is derived from them.
 `/api/outcomes/stats` reports closed, success, and acceptance rates;
 `/api/outcomes/export` emits the labelled corpus.
 
+`outcomes/attempts.py` reads the ledger back into the next briefing as
+`prior_attempts`: up to five earlier reports on similar work in the same
+project, so an approach that was tried and rejected is seen before it is
+repeated.
+
+- attempts are reports, not company memory: they never move the verdict or
+  count toward `memory_count`;
+- `verified_outcome` is set only from GitHub's own deliveries, because `signal`
+  is free text on the outcomes API;
+- matching is deterministic, needs at least two distinctive shared terms, and
+  shows nothing rather than a weak match.
+
 `skills/library.py` distils successful execution runs into learned skills —
 the complement to `SkillSpec`, which compiles what is written down:
 

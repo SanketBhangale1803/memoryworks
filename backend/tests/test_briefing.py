@@ -149,7 +149,8 @@ def test_precedent_is_carried_through_when_the_library_has_any():
                 "id": "skl_1",
                 "name": "payments-pool-recovery",
                 "trigger": "payments pool exhaustion",
-                "steps": ["check connection count"],
+                "approach": "check connection count",
+                "files": ["app/pool.py"],
                 "successes": 3,
                 "confidence": 0.8,
             }
@@ -157,6 +158,8 @@ def test_precedent_is_carried_through_when_the_library_has_any():
     )
     assert brief["precedents"][0]["skill_id"] == "skl_1"
     assert brief["precedents"][0]["successes"] == 3
+    assert brief["precedents"][0]["approach"] == "check connection count"
+    assert brief["precedents"][0]["files"] == ["app/pool.py"]
 
 
 def test_a_failing_retrieval_degrades_the_briefing_instead_of_raising():

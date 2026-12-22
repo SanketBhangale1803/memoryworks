@@ -2,7 +2,9 @@
 
 Each case is an intent an agent might send ("raise worker concurrency to 96")
 plus the sources a correct briefing has to surface, the sources it must not
-surface, and whether a person should have to approve the change. The corpus is
+surface, and whether a person should have to approve the change. Some cases also
+name the earlier attempts a briefing has to show or keep out; those are reported
+through the outcome route first, the way a real agent would. The corpus is
 ingested through the real IngestionService and every briefing is served by the
 real /api/briefings route, so the score covers extraction, scoping, retrieval
 and the verdict together — the same path an MCP or WebMCP agent takes.
@@ -114,6 +116,21 @@ def run(cases_path: Path) -> dict:
             "total": len(mine),
         }
 
+    # What earlier agents did, reported the way an agent reports it.
+    for job in spec.get("history", []):
+        served = client.post(
+            "/api/briefings",
+            headers=headers,
+            json={"task": job["task"], "service": job["service"], "project_id": project_id},
+        )
+        served.raise_for_status()
+        for report in job["reports"]:
+            client.post(
+                "/api/briefings/outcome",
+                headers=headers,
+                json={"briefing_id": served.json()["briefing_id"], **report},
+            ).raise_for_status()
+
     results = []
     for case in spec["cases"]:
         response = client.post(
@@ -151,6 +168,9 @@ def run(cases_path: Path) -> dict:
         verdict_ok = (
             brief.get("verdict") == case["expect_verdict"] if "expect_verdict" in case else True
         )
+        attempts = [item["action"] for item in brief.get("prior_attempts") or []]
+        attempts_missed = [a for a in case.get("must_surface_attempts", []) if a not in attempts]
+        attempts_leaked = [a for a in case.get("must_not_surface_attempts", []) if a in attempts]
         first_rank = next(
             (index + 1 for index, source in enumerate(surfaced_sources) if source in must),
             None,
@@ -174,6 +194,9 @@ def run(cases_path: Path) -> dict:
                     s for s in missed if coverage.get(s, {}).get("total", 0) == 0
                 ],
                 "leaked": leaked,
+                "attempts": attempts,
+                "attempts_missed": attempts_missed,
+                "attempts_leaked": attempts_leaked,
                 "first_correct_rank": first_rank,
                 # Share of what was shown that the case asked for. A briefing that
                 # surfaces the right source among five unrelated ones "passes" on
@@ -186,7 +209,9 @@ def run(cases_path: Path) -> dict:
                 "ledger_memory_ids": len(
                     json.loads((ledger or {}).get("evidence_ids_json") or "[]")
                 ),
-                "passed": not missed and not leaked and approval_ok and verdict_ok,
+                "passed": not (missed or leaked or attempts_missed or attempts_leaked)
+                and approval_ok
+                and verdict_ok,
             }
         )
 
@@ -248,6 +273,10 @@ def _print(report: dict) -> None:
                 print(f"          missed  {source} ({why})")
         for source in r["leaked"]:
             print(f"          leaked  {source}")
+        for action in r["attempts_missed"]:
+            print(f"          missed attempt  {action}")
+        for action in r["attempts_leaked"]:
+            print(f"          leaked attempt  {action}")
         if not r["approval_ok"]:
             print(f"          approval: got {r['requires_approval']}, expected the opposite")
         if not r["verdict_ok"]:

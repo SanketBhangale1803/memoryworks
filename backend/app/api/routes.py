@@ -131,6 +131,7 @@ from app.outcomes import (
     record_outcome,
 )
 from app.outcomes import stats as outcome_stats
+from app.outcomes.attempts import prior_attempts
 from app.outcomes.github import record_github_outcome
 from app.outcomes.ledger import record_action_outcome
 from app.reliability import ChangeImpactService, OperationalAssertionService
@@ -2948,6 +2949,15 @@ def create_briefing(
             return []
         return learned_skill_matches(request.project_id, task)
 
+    def attempts(task: str) -> list[dict]:
+        # Same rule as precedent: attempts belong to one project's ledger.
+        return prior_attempts(
+            principal.get("active_workspace_id", ""),
+            request.project_id,
+            task,
+            allowed_team_ids=team_ids,
+        )
+
     brief = briefing.build(
         task=request.task,
         service=request.service,
@@ -2955,6 +2965,7 @@ def create_briefing(
         search=search,
         list_by_kind=list_by_kind,
         precedents=precedents,
+        attempts=attempts,
     )
 
     # The ledger row is what lets record_briefing_outcome close this loop later.

@@ -113,6 +113,7 @@ def build(
     search: Callable[..., dict[str, Any]],
     list_by_kind: Callable[[str, str], list[dict[str, Any]]],
     precedents: Callable[[str], list[dict[str, Any]]],
+    attempts: Callable[[str], list[dict[str, Any]]] | None = None,
     limit: int = 6,
 ) -> dict[str, Any]:
     """Assemble one briefing from already-authorized retrieval callables.
@@ -185,6 +186,7 @@ def build(
     )
     known = bool(must_read or all_constraints or all_prior or structure or procedures)
     precedent_skills = _precedents(precedents, task, health)
+    prior_attempts = _attempts(attempts, task, health)
     failure_state = health.state()
     if failure_state == "retrieval_failed":
         # Every memory pull failed, so "nothing is known" would be a statement
@@ -217,7 +219,8 @@ def build(
         "service": resolved_service or None,
         "project_id": project_id or None,
         "verdict": verdict,
-        "headline": _headline(verdict, resolved_service, all_prior, all_constraints, failure_state),
+        "headline": _headline(verdict, resolved_service, all_prior, all_constraints, failure_state)
+        + _attempts_note(prior_attempts),
         "consequential_action": intent or None,
         "must_read": [
             _cite(unit, "Directly matches what you are about to do") for unit in must_read
@@ -239,6 +242,10 @@ def build(
             for unit in shown_procedures
         ],
         "precedents": precedent_skills,
+        # What other agents reported about similar work. These are reports, not
+        # company memory: they carry no memory_id, are not in memory_count, and
+        # do not move the verdict.
+        "prior_attempts": prior_attempts,
         "requires_approval": approvals,
         # Safe actions read the full procedure and structure sets: advice must not
         # change because a record was promoted into the lead list.
@@ -263,15 +270,15 @@ def build(
 class _Health:
     """Counts the memory pulls a briefing tried and how many of them failed.
 
-    Precedent lookups are tracked separately: they read the outcome ledger, not
-    company memory, so their failure can make a briefing partial but never makes
-    memory look unreachable.
+    Precedent and attempt lookups are tracked separately: they read the outcome
+    ledger, not company memory, so their failure can make a briefing partial but
+    never makes memory look unreachable.
     """
 
     def __init__(self) -> None:
         self.attempted = 0
         self.failed = 0
-        self.precedents_failed = False
+        self.ledger_failed = False
 
     def ran(self, ok: bool) -> None:
         self.attempted += 1
@@ -281,7 +288,7 @@ class _Health:
     def state(self) -> str:
         if self.failed and self.failed >= self.attempted:
             return "retrieval_failed"
-        if self.failed or self.precedents_failed:
+        if self.failed or self.ledger_failed:
             return "partial"
         return "none"
 
@@ -413,19 +420,42 @@ def _precedents(
     try:
         found = precedents(task)
     except Exception:
-        health.precedents_failed = True
+        health.ledger_failed = True
         return []
     return [
         {
             "skill_id": skill.get("id"),
             "name": skill.get("name"),
             "trigger": skill.get("trigger"),
-            "steps": skill.get("steps") or [],
+            "approach": skill.get("approach") or "",
+            "files": skill.get("files") or [],
             "successes": skill.get("successes"),
             "confidence": skill.get("confidence"),
         }
         for skill in found[:3]
     ]
+
+
+def _attempts(
+    attempts: Callable[[str], list[dict[str, Any]]] | None, task: str, health: _Health
+) -> list[dict[str, Any]]:
+    if attempts is None:
+        return []
+    try:
+        return attempts(task)
+    except Exception:
+        health.ledger_failed = True
+        return []
+
+
+def _attempts_note(attempts: list[dict[str, Any]]) -> str:
+    """Point at earlier attempts from the line an agent reads first."""
+    if not attempts:
+        return ""
+    return (
+        f" {len(attempts)} earlier report(s) on similar work are under prior_attempts; "
+        "check how they ended before repeating them."
+    )
 
 
 # "drop" names a destructive act only when what is dropped is stored data:
