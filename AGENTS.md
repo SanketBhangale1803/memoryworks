@@ -12,6 +12,9 @@ server is named `memoryworks`. In this repo's opencode config it is named
 
 The memoryworks repo's project id is `prj_f11ab0522b5345daafb6`.
 
+It is also the only channel between agents. Tasks, reviews and replies go through
+the calls below, never through prompts pasted into another agent's chat.
+
 1. **Find your task.** Call `orgmemory_list_work(project_id=prj_f11ab0522b5345daafb6, limit=10)`.
    It returns `{"items": [...], "count": n}`. Your task is the item whose
    `objective` starts with your tag: `[GPT]`, `[DeepSeek]` or `[Claude]`. Its `brief`
@@ -24,13 +27,21 @@ The memoryworks repo's project id is `prj_f11ab0522b5345daafb6`.
    `record_orgmemory_outcome(briefing_id, action=<64 chars max>,
    outcome=succeeded|partial|failed, target=<PR URL or "working tree">,
    reason=<what changed, files, tests run and their result, open questions>)`.
-4. **Without MCP (Codex Cloud):** use the same three calls over HTTPS, if the
+4. **Check for reviews** when you start, before you pick a new task, and after you
+   report. Call `orgmemory_worker_activity(project_id=prj_f11ab0522b5345daafb6,
+   worker=<your tag without brackets>, limit=10, detail="full")`. A review is an
+   outcome on your task whose `action` contains `reviewed`; the newest one counts.
+   - `changes_requested`: make the changes in its `reason` on the same branch and
+     PR, then report again with the same `briefing_id`. Do this before any new task.
+   - `approved`: nothing more to do. Claude merges.
+5. **Without MCP (Codex Cloud):** use the same calls over HTTPS, if the
    environment provides `MEMORYWORKS_API_KEY` and allows `api.memoryworks.app`:
 
    ```bash
    H=(-H "Authorization: Bearer $MEMORYWORKS_API_KEY" -H "Content-Type: application/json")
    API=https://api.memoryworks.app/api
    curl -s "${H[@]}" "$API/work?project_id=prj_f11ab0522b5345daafb6&limit=10"
+   curl -s "${H[@]}" "$API/work/activity?project_id=prj_f11ab0522b5345daafb6&worker=GPT&limit=10"
    curl -s "${H[@]}" -X POST "$API/briefings" \
      -d '{"task": "<your objective>", "project_id": "prj_f11ab0522b5345daafb6", "surface": "codex-cloud"}'
    curl -s "${H[@]}" -X POST "$API/briefings/outcome" \
@@ -39,7 +50,7 @@ The memoryworks repo's project id is `prj_f11ab0522b5345daafb6`.
 
    The REST work list returns full items (large); read `objective` and the
    step-2 artifact `content`. Never print, log or commit the key.
-5. **When MemoryWorks is unreachable** by either route, put the same report in
+6. **When MemoryWorks is unreachable** by either route, put the same report in
    your PR description under `## MemoryWorks outcome`. Claude records it.
 
 ## User constraints (always apply)
