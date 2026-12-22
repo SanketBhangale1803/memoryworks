@@ -196,7 +196,16 @@ test("approvals are decided on one authorized path, by a person or an agent", ()
   assert.match(approvals, /With an admin/);
 });
 
-test("employees cannot receive the browser-agent approval-decision tools", async () => {
+test("employees can review prior attempts without receiving approval-decision tools", async () => {
+  const { WEBMCP_TOOL_CATALOG } = await import(
+    dataModule(catalog.replace('"@/lib/orgTools"', JSON.stringify(orgToolsUrl)))
+  );
+  const example = WEBMCP_TOOL_CATALOG.find((tool) => tool.name === "get_orgmemory_briefing").resultExample;
+  const response = {
+    briefing_id: "ctx_1", task: "t", verdict: "no_memory", headline: "h",
+    must_read: [], constraints: [], prior_incidents: [], blast_radius: [], procedures: [],
+    precedents: [], requires_approval: [], safe_actions: [], open_questions: [], memory_count: 0,
+  };
   const registered = new Map();
   const previousDocument = globalThis.document;
   globalThis.document = {
@@ -213,7 +222,7 @@ test("employees cannot receive the browser-agent approval-decision tools", async
       getActiveProjectId: () => "prj_demo",
       async ask() { return { answer: "ok", answer_sufficient: true, answer_scope: "project", evidence: [] }; },
       async inspectChanges() { return []; },
-      async brief() { return { briefing_id: "ctx_1", task: "t", verdict: "no_memory", headline: "h", must_read: [], constraints: [], prior_incidents: [], blast_radius: [], procedures: [], precedents: [], requires_approval: [], safe_actions: [], open_questions: [], memory_count: 0 }; },
+      async brief() { return response; },
       async recordOutcome() { return { briefing_id: "ctx_1", action: { id: "act_1", action_type: "a" }, outcome: { id: "out_1", outcome: "unknown", reward: 0 }, recorded: true }; },
       async searchMemory() { return []; },
       async getMemory() { throw new Error("not found"); },
@@ -228,6 +237,24 @@ test("employees cannot receive the browser-agent approval-decision tools", async
       async listApprovals() { return []; },
       canResolveApprovals: false,
     });
+    const brief = () => registered.get("get_orgmemory_briefing").execute({ task: "Recover the payments pool" });
+    const legacy = await brief();
+    assert.equal(legacy.content[0].text, "No company memory covers this yet. h");
+    response.prior_attempts = [];
+    assert.equal((await brief()).content[0].text, legacy.content[0].text);
+    response.prior_attempts = example.prior_attempts;
+    response.precedents = example.precedents;
+    const current = await brief();
+    assert.equal(current.content[0].text, legacy.content[0].text + " 1 prior attempt to check.");
+    assert.equal(current.structuredContent.memory_count, 0);
+    assert.equal(current.structuredContent.verdict, "no_memory");
+    const [attempt] = current.structuredContent.prior_attempts;
+    assert.equal(attempt.outcome, "succeeded");
+    assert.equal(attempt.verified_outcome, "failed");
+    assert.ok(!("memory_id" in attempt));
+    assert.ok(current.structuredContent.precedents[0].approach);
+    assert.deepEqual(current.structuredContent.precedents[0].files, ["payments/worker.py"]);
+
     // Everything except the two human-decision tools, which are admin-only.
     assert.equal(registration.toolCount, runtime.MEMORYWORKS_TOOLS.length - 2);
     assert.equal(registered.has("resolve_orgmemory_approval"), false);

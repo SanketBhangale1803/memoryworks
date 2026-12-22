@@ -134,7 +134,26 @@ export type MemoryWorksBriefingCitation = {
   why_it_matters: string;
 };
 
+type AttemptOutcome = "succeeded" | "partial" | "failed" | "abandoned";
+
+export type MemoryWorksBriefingAttempt = {
+  attempt_id: string;
+  briefing_id: string;
+  task: string;
+  action: string;
+  outcome: AttemptOutcome;
+  reason: string;
+  target: string;
+  signal: "agent" | "human" | "ci" | "github" | "execution";
+  /** Independent evidence takes priority over the reported outcome. */
+  verified_outcome: AttemptOutcome | "";
+  observed_at: string;
+  similarity: number;
+};
+
 export type MemoryWorksBriefingPrecedent = {
+  approach?: string;
+  files?: string[];
   skill_id?: string;
   name?: string;
   trigger?: string;
@@ -159,6 +178,7 @@ export type MemoryWorksBriefing = {
   blast_radius: MemoryWorksBriefingCitation[];
   procedures: MemoryWorksBriefingCitation[];
   precedents: MemoryWorksBriefingPrecedent[];
+  prior_attempts?: MemoryWorksBriefingAttempt[];
   requires_approval: string[];
   safe_actions: string[];
   open_questions: string[];
@@ -724,7 +744,9 @@ export async function registerMemoryWorksTools(
                 : briefing.verdict === "requires_approval"
                   ? `Human approval required. ${briefing.prior_incidents.length} prior incident(s) and ${briefing.constraints.length} recorded decision(s) apply.`
                   : `${briefing.memory_count} remembered record(s) apply before you act.`;
-            return toolResult(summary, briefing);
+            const count = briefing.prior_attempts?.length ?? 0;
+            const history = count ? ` ${count} prior attempt${count === 1 ? "" : "s"} to check.` : "";
+            return toolResult(summary + history, briefing);
           }),
       },
       registration,

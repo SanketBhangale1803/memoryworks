@@ -22,14 +22,17 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from collections import Counter
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
 import httpx
 
+from ._briefing import history_sections
 from .client import MemoryWorks
 from .exceptions import MemoryWorksError
+from .models import BriefingResponse
 
 CHECK_NAME = "MemoryWorks briefing"
 COMMENT_MARKER = "<!-- memoryworks-briefing -->"
@@ -205,9 +208,17 @@ def summarize_task(
     return _clip(task, TASK_LIMIT)
 
 
-def fingerprint(task: str, service: str, project_id: str) -> str:
+def fingerprint(
+    task: str, service: str, project_id: str, *, show_memory_text: bool = False
+) -> str:
     payload = json.dumps(
-        {"task": task, "service": service, "project_id": project_id}, sort_keys=True
+        {
+            "task": task,
+            "service": service,
+            "project_id": project_id,
+            "show_memory_text": show_memory_text,
+        },
+        sort_keys=True,
     )
     return hashlib.sha256(payload.encode()).hexdigest()[:16]
 
@@ -293,6 +304,38 @@ def _no_service_note(briefing: Mapping[str, Any]) -> str:
     )
 
 
+def _history_lines(briefing: BriefingResponse, show_memory_text: bool) -> list[str]:
+    if not show_memory_text:
+        attempts = briefing.prior_attempts
+        if not attempts:
+            return []
+        # Only fixed labels can reach a public repository, even with bad input.
+        totals = Counter()
+        for attempt in attempts:
+            outcome = attempt.verified_outcome or attempt.outcome
+            if outcome not in {"failed", "partial", "succeeded", "abandoned"}:
+                outcome = "unknown"
+            totals[outcome] += 1
+        counts = ", ".join(f"{n} {label}" for label, n in sorted(totals.items()))
+        noun = "report" if len(attempts) == 1 else "reports"
+        return [
+            "",
+            (
+                f"{len(attempts)} past {noun} on similar work ({counts}). "
+                "Use `--show-memory-text` to show details."
+            ),
+        ]
+
+    lines = []
+    for heading, entries in history_sections(briefing):
+        lines.extend(["", f"**{heading}**"])
+        for entry in entries:
+            # Keep links, HTML and mentions inert inside a single code span.
+            safe = _clip(_clean(entry), BODY_LIMIT).replace("`", "'")
+            lines.append(f"- `{safe}`")
+    return lines
+
+
 def render_markdown(
     *,
     assessment: Assessment,
@@ -357,6 +400,9 @@ def render_markdown(
                 lines.append(entry)
             if len(cited) > limit:
                 lines.append(f"- …and {len(cited) - limit} more in the check details")
+        lines.extend(
+            _history_lines(BriefingResponse.from_dict(dict(briefing)), show_memory_text)
+        )
         questions = [str(q) for q in briefing.get("open_questions") or []]
         if questions and not short:
             lines.append("")
@@ -526,7 +572,8 @@ def run(
         except GitHubCheckError:
             files = []  # fall back to the counts in the event payload
     task = summarize_task(pull, files)
-    fp = fingerprint(task, service, project_id)
+    # Turning off detailed output must replace any visible notes on this SHA.
+    fp = fingerprint(task, service, project_id, show_memory_text=show_memory_text)
 
     existing = github.find_check_run(pull.repository, pull.head_sha) if github else None
     if existing and not rebrief:

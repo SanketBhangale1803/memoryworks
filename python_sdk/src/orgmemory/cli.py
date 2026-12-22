@@ -13,6 +13,7 @@ from typing import Any
 import httpx
 
 from . import github_check, hooks
+from ._briefing import history_sections
 from .client import MemoryWorks, env_setting
 from .exceptions import MemoryWorksError
 from .models import AskResponse, BriefingOutcomeReceipt, BriefingResponse
@@ -227,7 +228,10 @@ def build_parser() -> argparse.ArgumentParser:
     check.add_argument(
         "--show-memory-text",
         action="store_true",
-        help="Include memory subjects in the check and comment (visible to repo readers).",
+        help=(
+            "Show memory subjects, precedent details and private prior attempt notes "
+            "in the check and comment (visible to all repository readers)."
+        ),
     )
     check.add_argument("--no-comment", action="store_true", help="Post the check only.")
     check.add_argument(
@@ -352,6 +356,10 @@ def _print_briefing(value: BriefingResponse) -> None:
             print(
                 f"  - [{item.memory_id}] {label}: {item.subject} — {item.why_it_matters}"
             )
+    for heading, entries in history_sections(value):
+        print(f"\n{heading}")
+        for entry in entries:
+            print(f"  - {entry}")
     if value.open_questions:
         print("\nOpen questions:")
         for question in value.open_questions:
