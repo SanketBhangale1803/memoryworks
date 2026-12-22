@@ -8,6 +8,7 @@ from typing import Any
 
 import httpx
 import pytest
+
 from orgmemory import cli, github_check, hooks
 from orgmemory.client import MemoryWorks
 
@@ -47,7 +48,9 @@ def _briefing(**overrides: Any) -> dict[str, Any]:
 class FakeMemoryWorks:
     """A MockTransport-backed API that records every briefing request."""
 
-    def __init__(self, briefing: dict[str, Any] | None = None, status: int = 200) -> None:
+    def __init__(
+        self, briefing: dict[str, Any] | None = None, status: int = 200
+    ) -> None:
         self.briefing = briefing or _briefing()
         self.status = status
         self.requests: list[tuple[str, dict[str, Any]]] = []
@@ -98,7 +101,9 @@ def fake_api(monkeypatch) -> FakeMemoryWorks:
 
 
 def test_brief_wraps_get_briefing_and_prints_the_verdict(fake_api, capsys) -> None:
-    code = cli.main(["brief", "raise the payments worker limit", "--service", "payments"])
+    code = cli.main(
+        ["brief", "raise the payments worker limit", "--service", "payments"]
+    )
 
     assert code == 0
     path, body = fake_api.requests[0]
@@ -152,7 +157,9 @@ def test_outcome_rejects_labels_outside_the_closed_vocabulary(fake_api) -> None:
 
 
 def test_outcome_rejects_non_object_detail(fake_api, capsys) -> None:
-    code = cli.main(["outcome", "ctx_1", "x_y", "--outcome", "failed", "--detail", "[1]"])
+    code = cli.main(
+        ["outcome", "ctx_1", "x_y", "--outcome", "failed", "--detail", "[1]"]
+    )
     assert code == 1
     assert fake_api.requests == []
 
@@ -160,7 +167,9 @@ def test_outcome_rejects_non_object_detail(fake_api, capsys) -> None:
 # --------------------------------------------------------------- GitHub check
 
 
-def _event(sha: str = "a" * 40, title: str = "Raise payments worker pool", body: str = "") -> dict:
+def _event(
+    sha: str = "a" * 40, title: str = "Raise payments worker pool", body: str = ""
+) -> dict:
     return {
         "action": "opened",
         "number": 7,
@@ -202,7 +211,9 @@ class FakeGitHub:
         if "/commits/" in path and path.endswith("/check-runs"):
             sha = path.split("/commits/")[1].split("/")[0]
             runs = [r for r in self.check_runs.values() if r["head_sha"] == sha]
-            return httpx.Response(200, json={"total_count": len(runs), "check_runs": runs})
+            return httpx.Response(
+                200, json={"total_count": len(runs), "check_runs": runs}
+            )
         if path.endswith("/check-runs") and request.method == "POST":
             run = {**json.loads(request.content), "id": len(self.check_runs) + 1}
             self.check_runs[run["id"]] = run
@@ -224,10 +235,14 @@ class FakeGitHub:
         return httpx.Response(404, json={"message": "Not Found"})
 
     def api(self) -> github_check.GitHubAPI:
-        return github_check.GitHubAPI("ghs_test", transport=httpx.MockTransport(self.handler))
+        return github_check.GitHubAPI(
+            "ghs_test", transport=httpx.MockTransport(self.handler)
+        )
 
 
-def _run(fake: FakeMemoryWorks, gh: FakeGitHub, event: dict | None = None, **kwargs: Any):
+def _run(
+    fake: FakeMemoryWorks, gh: FakeGitHub, event: dict | None = None, **kwargs: Any
+):
     return github_check.run(
         event=event or _event(), github=gh.api(), memoryworks=fake.client(), **kwargs
     )
@@ -315,7 +330,9 @@ def test_no_memory_without_retrieval_health_fails_as_briefing_unavailable() -> N
     assert result.conclusion == "failure"
     summary = gh.check_runs[1]["output"]["summary"]
     assert "Briefing unavailable" in summary
-    assert "holds nothing" in summary  # only inside the explicit "not reported as" sentence
+    assert (
+        "holds nothing" in summary
+    )  # only inside the explicit "not reported as" sentence
     assert 'not reported as "company memory holds nothing"' in summary
 
 
@@ -329,17 +346,24 @@ def test_no_memory_with_healthy_retrieval_is_neutral_not_permission() -> None:
 
 
 def test_a_reported_retrieval_failure_is_unavailable_whatever_the_verdict() -> None:
-    assessment = github_check.assess(_briefing(verdict="proceed", failure_state="retrieval_failed"))
+    assessment = github_check.assess(
+        _briefing(verdict="proceed", failure_state="retrieval_failed")
+    )
     assert assessment.state == "unavailable"
 
 
 def test_requires_approval_needs_a_person_and_never_succeeds() -> None:
     briefing = _briefing(
         verdict="requires_approval",
-        requires_approval=["This request involves raising a limit. A person has to agree."],
+        requires_approval=[
+            "This request involves raising a limit. A person has to agree."
+        ],
     )
     assert github_check.assess(briefing).conclusion == "action_required"
-    assert github_check.assess(briefing, approval_conclusion="neutral").conclusion == "neutral"
+    assert (
+        github_check.assess(briefing, approval_conclusion="neutral").conclusion
+        == "neutral"
+    )
 
     fake, gh = FakeMemoryWorks(briefing), FakeGitHub()
     _run(fake, gh)
@@ -380,7 +404,9 @@ def test_a_huge_pull_request_is_summarized_under_the_task_limit() -> None:
         }
         for i in range(3000)
     ]
-    pull = github_check.PullRequest.from_event(_event(body="<!-- template -->" + "x" * 50_000))
+    pull = github_check.PullRequest.from_event(
+        _event(body="<!-- template -->" + "x" * 50_000)
+    )
 
     task = github_check.summarize_task(pull, files)
 
@@ -413,7 +439,9 @@ def test_cli_github_check_dry_run_prints_without_calling_github(
     assert "briefing_id: `ctx_1`" in capsys.readouterr().out
 
 
-def test_cli_github_check_without_a_token_fails_clearly(fake_api, tmp_path, monkeypatch) -> None:
+def test_cli_github_check_without_a_token_fails_clearly(
+    fake_api, tmp_path, monkeypatch
+) -> None:
     event_path = tmp_path / "event.json"
     event_path.write_text(json.dumps(_event()), encoding="utf-8")
     monkeypatch.delenv("GITHUB_TOKEN", raising=False)
@@ -442,7 +470,9 @@ def _bash(command: str, session: str = "s1") -> dict:
 
 def test_hook_ignores_read_only_commands_and_reads() -> None:
     fake = FakeMemoryWorks()
-    assert hooks.claude_code(_bash("ls -la && git status"), client=fake.client()) is None
+    assert (
+        hooks.claude_code(_bash("ls -la && git status"), client=fake.client()) is None
+    )
     read = {"session_id": "s1", "tool_name": "Read", "tool_input": {"file_path": "/x"}}
     assert hooks.claude_code(read, client=fake.client()) is None
     assert fake.requests == []
@@ -463,7 +493,9 @@ def test_hook_briefs_a_consequential_command_and_asks_for_the_outcome() -> None:
 
 
 def test_hook_escalates_requires_approval_to_the_person_and_never_allows() -> None:
-    fake = FakeMemoryWorks(_briefing(verdict="requires_approval", requires_approval=["r"]))
+    fake = FakeMemoryWorks(
+        _briefing(verdict="requires_approval", requires_approval=["r"])
+    )
 
     first = hooks.claude_code(
         _bash("kubectl scale deploy/payments --replicas=0"), client=fake.client()
@@ -510,7 +542,10 @@ def test_hook_without_an_api_key_does_not_call_the_network(monkeypatch) -> None:
 
     response = hooks.claude_code(_bash("npm publish"))
 
-    assert "MEMORYWORKS_API_KEY is not set" in response["hookSpecificOutput"]["additionalContext"]
+    assert (
+        "MEMORYWORKS_API_KEY is not set"
+        in response["hookSpecificOutput"]["additionalContext"]
+    )
 
 
 def test_cursor_hook_only_ever_escalates() -> None:
@@ -523,7 +558,9 @@ def test_cursor_hook_only_ever_escalates() -> None:
         assert response["permission"] == "ask"
         assert "record_orgmemory_outcome" in response["agent_message"]
         assert fake.requests[0][1]["surface"] == "cursor"
-    down = hooks.cursor({"command": "helm upgrade x"}, client=FakeMemoryWorks(status=500).client())
+    down = hooks.cursor(
+        {"command": "helm upgrade x"}, client=FakeMemoryWorks(status=500).client()
+    )
     assert down["permission"] == "ask"
 
 
@@ -537,7 +574,9 @@ def test_cli_hook_reads_stdin_and_prints_hook_json(monkeypatch, capsys) -> None:
     assert printed["hookSpecificOutput"]["hookEventName"] == "PreToolUse"
 
 
-def test_cli_hook_prints_nothing_for_steps_it_does_not_brief(monkeypatch, capsys) -> None:
+def test_cli_hook_prints_nothing_for_steps_it_does_not_brief(
+    monkeypatch, capsys
+) -> None:
     monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(_bash("pytest -q"))))
     assert cli.main(["hook", "claude-code"]) == 0
     assert capsys.readouterr().out == ""
@@ -567,7 +606,9 @@ def test_typed_history_keeps_the_raw_report_and_legacy_steps():
 
     reports = [_attempt(attempt_id=f"out_{i}") for i in range(5)]
     prior = {"approach": "Drain requests", "files": ["worker.py"]}
-    response = BriefingResponse.from_dict(_briefing(prior_attempts=reports, precedents=[prior]))
+    response = BriefingResponse.from_dict(
+        _briefing(prior_attempts=reports, precedents=[prior])
+    )
     assert [item.raw for item in response.prior_attempts] == reports
     attempt = response.prior_attempts[0]
     assert isinstance(attempt, BriefingAttempt)
@@ -615,8 +656,57 @@ def test_reports_are_separate_bounded_and_verified_across_clients(fake_api, caps
         )
         assert "partial — Checked logs" in history
         assert "succeeded (verified) — Drained queue" in history
-        assert history.index("Restarted") < history.index("Checked") < history.index("Drained")
+        assert (
+            history.index("Restarted")
+            < history.index("Checked")
+            < history.index("Drained")
+        )
         assert "Drain requests — worker.py" in history
+
+
+def test_github_keeps_attempt_notes_private_by_default():
+    reports = [
+        _attempt(),
+        _attempt(verified_outcome="partial"),
+        _attempt(outcome="partial", verified_outcome=""),
+        _attempt(outcome="private-label", verified_outcome=""),
+    ]
+    gh = FakeGitHub()
+    _run(FakeMemoryWorks(_briefing(prior_attempts=reports)), gh)
+    for text in (
+        gh.check_runs[1]["output"]["summary"],
+        next(iter(gh.comments.values()))["body"],
+    ):
+        (line,) = [line for line in text.splitlines() if "past reports" in line]
+        assert "4 past reports on similar work (1 failed, 2 partial, 1 unknown)" in line
+        assert "--show-memory-text" in line
+        assert "private-label" not in text
+        for field in (
+            "action",
+            "reason",
+            "target",
+            "task",
+            "attempt_id",
+            "briefing_id",
+        ):
+            assert reports[0][field] not in text
+
+
+def test_disabling_attempt_details_refreshes_the_same_check_and_comment():
+    fake = FakeMemoryWorks(_briefing(prior_attempts=[_attempt()]))
+    gh = FakeGitHub()
+    _run(fake, gh, show_memory_text=True)
+    assert "Queue drained" in gh.check_runs[1]["output"]["summary"]
+    assert "Queue drained" in next(iter(gh.comments.values()))["body"]
+
+    assert not _run(fake, gh).reused
+    assert len(gh.comments) == len(gh.check_runs) == 1
+    for text in (
+        gh.check_runs[1]["output"]["summary"],
+        next(iter(gh.comments.values()))["body"],
+    ):
+        assert "1 past report on similar work (1 failed)" in text
+        assert "Queue drained" not in text
 
 
 def test_untrusted_reports_cannot_break_out_of_github_inline_code():
@@ -628,8 +718,13 @@ def test_untrusted_reports_cannot_break_out_of_github_inline_code():
         target="working tree\n- forged",
     )
     gh = FakeGitHub()
-    _run(FakeMemoryWorks(_briefing(prior_attempts=[hostile])), gh)
-    for text in (gh.check_runs[1]["output"]["summary"], next(iter(gh.comments.values()))["body"]):
+    _run(
+        FakeMemoryWorks(_briefing(prior_attempts=[hostile])), gh, show_memory_text=True
+    )
+    for text in (
+        gh.check_runs[1]["output"]["summary"],
+        next(iter(gh.comments.values()))["body"],
+    ):
         (line,) = [line for line in text.splitlines() if "Ignore" in line]
         assert line.startswith("- `failed") and line.endswith("working tree - forged`")
         assert line.count("`") == 2

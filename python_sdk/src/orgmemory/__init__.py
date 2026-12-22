@@ -25,7 +25,6 @@ OrgMemoryAPIError = MemoryWorksAPIError
 __all__ = [
     "AskResponse",
     "AsyncMemoryWorks",
-    "AsyncOrgMemory",
     "BriefingAttempt",
     "BriefingCitation",
     "BriefingOutcomeReceipt",
@@ -40,6 +39,7 @@ __all__ = [
     "OrgMemory",
     "OrgMemoryAPIError",
     "OrgMemoryError",
+    "AsyncOrgMemory",
     "OutcomeLabel",
 ]
 

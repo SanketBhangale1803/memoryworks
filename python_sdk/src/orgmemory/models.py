@@ -161,10 +161,14 @@ class BriefingCitation:
             subject=str(value.get("subject") or ""),
             content=str(value.get("content") or ""),
             why_it_matters=str(value.get("why_it_matters") or ""),
-            service=(str(value["service"]) if value.get("service") is not None else None),
+            service=(
+                str(value["service"]) if value.get("service") is not None else None
+            ),
             project_id=str(value.get("project_id") or ""),
             project_name=(
-                str(value["project_name"]) if value.get("project_name") is not None else None
+                str(value["project_name"])
+                if value.get("project_name") is not None
+                else None
             ),
             confidence=float(value.get("confidence") or 0.0),
             sources=int(value.get("sources") or 0),
@@ -277,8 +281,14 @@ class BriefingResponse:
             verdict=value.get("verdict") or "no_memory",
             headline=str(value.get("headline") or ""),
             briefing_id=str(value.get("briefing_id") or ""),
-            service=(str(value["service"]) if value.get("service") is not None else None),
-            project_id=(str(value["project_id"]) if value.get("project_id") is not None else None),
+            service=(
+                str(value["service"]) if value.get("service") is not None else None
+            ),
+            project_id=(
+                str(value["project_id"])
+                if value.get("project_id") is not None
+                else None
+            ),
             consequential_action=(
                 str(value["consequential_action"])
                 if value.get("consequential_action") is not None

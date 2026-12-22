@@ -154,7 +154,9 @@ def test_preflight_and_outcome_are_typed_and_preserve_structured_fields() -> Non
     assert receipt.action_type == "plan_changed"
     assert receipt.outcome == "succeeded"
     assert json.loads(requests[0].content)["surface"] == "github_check"
-    assert json.loads(requests[1].content)["detail"] == {"verification_scope": "fixture"}
+    assert json.loads(requests[1].content)["detail"] == {
+        "verification_scope": "fixture"
+    }
 
 
 def test_async_client() -> None:
@@ -181,8 +183,12 @@ def test_async_preflight_client() -> None:
                     200,
                     json={
                         **BRIEFING_PAYLOAD,
-                        "prior_attempts": [{"action": "Rollback", "outcome": "partial"}],
-                        "precedents": [{"approach": "Drain first", "files": ["payments.py"]}],
+                        "prior_attempts": [
+                            {"action": "Rollback", "outcome": "partial"}
+                        ],
+                        "precedents": [
+                            {"approach": "Drain first", "files": ["payments.py"]}
+                        ],
                     },
                 )
             return httpx.Response(

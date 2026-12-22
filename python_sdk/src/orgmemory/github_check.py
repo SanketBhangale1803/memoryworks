@@ -22,6 +22,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from collections import Counter
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any
@@ -79,7 +80,7 @@ class PullRequest:
     def from_event(cls, event: Mapping[str, Any], repository: str = "") -> PullRequest:
         pull = event.get("pull_request")
         if not isinstance(pull, Mapping):
-            raise ValueError(  # noqa: TRY004 - invalid event content, handled by the CLI
+            raise ValueError(
                 "The GitHub event has no pull_request; run this on pull_request events"
             )
         repo = repository or str((event.get("repository") or {}).get("full_name") or "")
@@ -147,7 +148,9 @@ def _clip(text: str, limit: int) -> str:
     return text[: max(0, limit - 1)].rstrip() + "…"
 
 
-def summarize_task(pull: PullRequest, files: list[Mapping[str, Any]] | None = None) -> str:
+def summarize_task(
+    pull: PullRequest, files: list[Mapping[str, Any]] | None = None
+) -> str:
     """Describe the pull request as a briefing intent of at most 2,000 characters.
 
     The wording is deliberate: it avoids "merge", "push", and "repository <name>"
@@ -167,11 +170,17 @@ def summarize_task(pull: PullRequest, files: list[Mapping[str, Any]] | None = No
         parts.append(f"Description: {body}")
 
     count = len(files) or pull.changed_files
-    additions = sum(int(f.get("additions") or 0) for f in files) if files else pull.additions
-    deletions = sum(int(f.get("deletions") or 0) for f in files) if files else pull.deletions
+    additions = (
+        sum(int(f.get("additions") or 0) for f in files) if files else pull.additions
+    )
+    deletions = (
+        sum(int(f.get("deletions") or 0) for f in files) if files else pull.deletions
+    )
     if count:
         line = f"Changes {count} file(s), +{additions}/-{deletions}"
-        top = sorted({str(f.get("filename") or "").split("/", 1)[0] for f in files} - {""})
+        top = sorted(
+            {str(f.get("filename") or "").split("/", 1)[0] for f in files} - {""}
+        )
         if top:
             line += " under " + ", ".join(top[:12])
         parts.append(line + ".")
@@ -190,14 +199,26 @@ def summarize_task(pull: PullRequest, files: list[Mapping[str, Any]] | None = No
             shown.append(path)
             used += cost
         if shown:
-            tail = f" and {len(paths) - len(shown)} more" if len(shown) < len(paths) else ""
+            tail = (
+                f" and {len(paths) - len(shown)} more"
+                if len(shown) < len(paths)
+                else ""
+            )
             task += prefix + ", ".join(shown) + tail + "."
     return _clip(task, TASK_LIMIT)
 
 
-def fingerprint(task: str, service: str, project_id: str) -> str:
+def fingerprint(
+    task: str, service: str, project_id: str, *, show_memory_text: bool = False
+) -> str:
     payload = json.dumps(
-        {"task": task, "service": service, "project_id": project_id}, sort_keys=True
+        {
+            "task": task,
+            "service": service,
+            "project_id": project_id,
+            "show_memory_text": show_memory_text,
+        },
+        sort_keys=True,
     )
     return hashlib.sha256(payload.encode()).hexdigest()[:16]
 
@@ -218,7 +239,9 @@ def assess(
     if failure_state and failure_state not in HEALTHY_FAILURE_STATES | {"partial"}:
         # The server says retrieval failed; whatever verdict came back is not
         # a statement about company memory.
-        return Assessment("unavailable", "failure", "Briefing unavailable: retrieval failed")
+        return Assessment(
+            "unavailable", "failure", "Briefing unavailable: retrieval failed"
+        )
     if verdict == "requires_approval":
         return Assessment(
             "requires_approval",
@@ -242,7 +265,9 @@ def assess(
             "Briefing unavailable: empty result could not be told apart from a retrieval failure",
         )
     if verdict == "proceed_with_context":
-        return Assessment("proceed_with_context", "success", "Proceed with the cited context")
+        return Assessment(
+            "proceed_with_context", "success", "Proceed with the cited context"
+        )
     if verdict == "proceed":
         return Assessment(
             "proceed", "success", "Proceed — relevant memory found, no constraint hit"
@@ -279,6 +304,38 @@ def _no_service_note(briefing: Mapping[str, Any]) -> str:
     )
 
 
+def _history_lines(briefing: BriefingResponse, show_memory_text: bool) -> list[str]:
+    if not show_memory_text:
+        attempts = briefing.prior_attempts
+        if not attempts:
+            return []
+        # Only fixed labels can reach a public repository, even with bad input.
+        totals = Counter()
+        for attempt in attempts:
+            outcome = attempt.verified_outcome or attempt.outcome
+            if outcome not in {"failed", "partial", "succeeded", "abandoned"}:
+                outcome = "unknown"
+            totals[outcome] += 1
+        counts = ", ".join(f"{n} {label}" for label, n in sorted(totals.items()))
+        noun = "report" if len(attempts) == 1 else "reports"
+        return [
+            "",
+            (
+                f"{len(attempts)} past {noun} on similar work ({counts}). "
+                "Use `--show-memory-text` to show details."
+            ),
+        ]
+
+    lines = []
+    for heading, entries in history_sections(briefing):
+        lines.extend(["", f"**{heading}**"])
+        for entry in entries:
+            # Keep links, HTML and mentions inert inside a single code span.
+            safe = _clip(_clean(entry), BODY_LIMIT).replace("`", "'")
+            lines.append(f"- `{safe}`")
+    return lines
+
+
 def render_markdown(
     *,
     assessment: Assessment,
@@ -302,7 +359,9 @@ def render_markdown(
         )
         lines.append(f"MemoryWorks could not serve a usable briefing: {reason}")
         lines.append("")
-        lines.append("Treat constraints for this change as unknown until the briefing is served.")
+        lines.append(
+            "Treat constraints for this change as unknown until the briefing is served."
+        )
     if briefing:
         lines.append(f"> {briefing.get('headline') or ''}")
         lines.append("")
@@ -341,15 +400,9 @@ def render_markdown(
                 lines.append(entry)
             if len(cited) > limit:
                 lines.append(f"- …and {len(cited) - limit} more in the check details")
-        for heading, entries in history_sections(
-            BriefingResponse.from_dict(dict(briefing)), include_precedents=show_memory_text
-        ):
-            lines.extend(["", f"**{heading}**"])
-            for entry in entries:
-                # Inline code keeps links, HTML and mentions inert. No report
-                # can close the span or start a separate Markdown block.
-                safe = _clip(_clean(entry), BODY_LIMIT).replace("`", "'")
-                lines.append(f"- `{safe}`")
+        lines.extend(
+            _history_lines(BriefingResponse.from_dict(dict(briefing)), show_memory_text)
+        )
         questions = [str(q) for q in briefing.get("open_questions") or []]
         if questions and not short:
             lines.append("")
@@ -408,7 +461,9 @@ class GitHubAPI:
                 message = response.json().get("message")
             except ValueError:
                 message = response.reason_phrase
-            raise GitHubCheckError(f"GitHub {method} {path} → {response.status_code}: {message}")
+            raise GitHubCheckError(
+                f"GitHub {method} {path} → {response.status_code}: {message}"
+            )
         return response.json() if response.content else {}
 
     def pull_files(self, repository: str, number: int) -> list[dict[str, Any]]:
@@ -435,13 +490,17 @@ class GitHubAPI:
                 return run
         return None
 
-    def create_check_run(self, repository: str, payload: dict[str, Any]) -> dict[str, Any]:
+    def create_check_run(
+        self, repository: str, payload: dict[str, Any]
+    ) -> dict[str, Any]:
         return self._call("POST", f"/repos/{repository}/check-runs", json=payload)
 
     def update_check_run(
         self, repository: str, check_run_id: int, payload: dict[str, Any]
     ) -> dict[str, Any]:
-        return self._call("PATCH", f"/repos/{repository}/check-runs/{check_run_id}", json=payload)
+        return self._call(
+            "PATCH", f"/repos/{repository}/check-runs/{check_run_id}", json=payload
+        )
 
     def upsert_comment(self, repository: str, number: int, body: str) -> int:
         existing = None
@@ -451,7 +510,9 @@ class GitHubAPI:
                 f"/repos/{repository}/issues/{number}/comments",
                 params={"per_page": 100, "page": page},
             )
-            existing = next((c for c in batch if COMMENT_MARKER in str(c.get("body") or "")), None)
+            existing = next(
+                (c for c in batch if COMMENT_MARKER in str(c.get("body") or "")), None
+            )
             if existing or len(batch) < 100:
                 break
         if existing:
@@ -511,7 +572,8 @@ def run(
         except GitHubCheckError:
             files = []  # fall back to the counts in the event payload
     task = summarize_task(pull, files)
-    fp = fingerprint(task, service, project_id)
+    # Turning off detailed output must replace any visible notes on this SHA.
+    fp = fingerprint(task, service, project_id, show_memory_text=show_memory_text)
 
     existing = github.find_check_run(pull.repository, pull.head_sha) if github else None
     if existing and not rebrief:
@@ -586,7 +648,9 @@ def run(
         check = github.update_check_run(pull.repository, int(existing["id"]), payload)
     else:
         check = github.create_check_run(pull.repository, payload)
-    result.check_run_id = int(check.get("id") or (existing or {}).get("id") or 0) or None
+    result.check_run_id = (
+        int(check.get("id") or (existing or {}).get("id") or 0) or None
+    )
 
     if comment and pull.number:
         body = render_markdown(

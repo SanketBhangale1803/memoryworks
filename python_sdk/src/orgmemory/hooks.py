@@ -129,7 +129,8 @@ def _load_state(session: str) -> dict[str, Any]:
     return {
         key: value
         for key, value in state.items()
-        if isinstance(value, dict) and now - float(value.get("at") or 0) < STATE_TTL_SECONDS
+        if isinstance(value, dict)
+        and now - float(value.get("at") or 0) < STATE_TTL_SECONDS
     }
 
 
@@ -181,7 +182,9 @@ def render_context(briefing: Mapping[str, Any], *, surface: str) -> str:
         lines.append("A person has to agree first:")
         lines.extend(f"- {reason}" for reason in reasons)
     lines.extend(_citation_lines(briefing))
-    for heading, entries in history_sections(BriefingResponse.from_dict(dict(briefing))):
+    for heading, entries in history_sections(
+        BriefingResponse.from_dict(dict(briefing))
+    ):
         lines.append(heading)
         lines.extend(f"- {entry}" for entry in entries)
     questions = briefing.get("open_questions") or []
