@@ -34,7 +34,7 @@ const claudeCodeConnect = `claude mcp add --transport http memoryworks ${HOSTED_
 # Then run /mcp in Claude Code and choose Authenticate.`;
 
 const hostedTools = [
-  ["get_orgmemory_briefing", "read", "Cited verdict, constraints, and precedents before consequential work."],
+  ["get_orgmemory_briefing", "read", "Review cited constraints and the approach and files from past successes. Treat prior_attempts as reports to check and prefer verified_outcome when available."],
   ["record_orgmemory_outcome", "write", "Record what happened after a briefing."],
   ["orgmemory_ask", "read", "Answer with current company memory and evidence."],
   ["orgmemory_search_memories", "read", "Search source-backed atomic memories."],

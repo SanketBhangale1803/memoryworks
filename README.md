@@ -127,13 +127,15 @@ The chat page registers 36 tools: 20 memory tools (13 read-only, 1 ledger-append
   "prior_incidents":  [{ "memory_id": "mem_018f", "type": "incident",   "subject": "payments outage: pool exhaustion" }],
   "blast_radius":     [{ "memory_id": "mem_79fc", "type": "dependency", "subject": "payments shares the PostgreSQL cluster" }],
   "requires_approval": ["This request involves restarting. A person has to agree before it happens."],
+  "prior_attempts": [{ "action": "Restarted one worker", "outcome": "succeeded", "verified_outcome": "failed" }],
+  "precedents": [{ "approach": "Drain the queue first.", "files": ["payments/worker.py"] }],
   "briefing_id": "ctx_d543"
 }
 ```
 
 Four properties make this safe to gate real work on, and each one was a deliberate decision:
 
-1. **No model runs in this path.** A briefing that returns a different verdict for the same intent on two consecutive calls is not a control. Retrieval is deterministic and every line carries a memory id a person can open.
+1. **No model runs in this path.** A briefing that returns a different verdict for the same intent on two consecutive calls is not a control. Retrieval is deterministic and every cited memory has an id a person can open. Check past reports separately. A nonempty `verified_outcome` takes precedence over the reported outcome.
 2. **Each memory appears in exactly one group.** Repeating one decision under both `must_read` and `constraints` made a single finding look like two, and cost the agent tokens to discover otherwise.
 3. **An unnamed service pulls no constraints at all.** Another team's postmortem shown under "this has gone wrong before" is indistinguishable from a real warning. With no service the briefing falls back to relevance and says so in `open_questions`.
 4. **`no_memory` is a distinct verdict.** "Nothing is known" and "nothing to worry about" are opposite instructions, and collapsing them is the failure that gets production restarted.

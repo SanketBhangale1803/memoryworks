@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 from types import TracebackType
-from typing import Any, TypeVar
+from typing import Any, Self
 
 import httpx
 
@@ -18,8 +18,6 @@ from .models import (
 )
 
 Json = dict[str, Any] | list[Any]
-ClientT = TypeVar("ClientT", bound="MemoryWorks")
-AsyncClientT = TypeVar("AsyncClientT", bound="AsyncMemoryWorks")
 
 
 def env_setting(name: str, default: str = "") -> str:
@@ -60,11 +58,7 @@ def _decode(response: httpx.Response) -> Any:
         payload = response.text
     if response.is_error:
         if isinstance(payload, dict):
-            message = str(
-                payload.get("detail")
-                or payload.get("message")
-                or response.reason_phrase
-            )
+            message = str(payload.get("detail") or payload.get("message") or response.reason_phrase)
         else:
             message = str(payload or response.reason_phrase)
         raise MemoryWorksAPIError(response.status_code, message, payload)
@@ -94,7 +88,7 @@ class MemoryWorks:
             transport=transport,
         )
 
-    def __enter__(self: ClientT) -> ClientT:
+    def __enter__(self) -> Self:
         return self
 
     def __exit__(
@@ -274,9 +268,7 @@ class MemoryWorks:
         )
 
     def context_envelope(self, envelope_id: str) -> ContextEnvelope:
-        return ContextEnvelope.from_dict(
-            self._request("GET", f"/api/memory/context/{envelope_id}")
-        )
+        return ContextEnvelope.from_dict(self._request("GET", f"/api/memory/context/{envelope_id}"))
 
     def swarm_run(self, run_id: str) -> dict[str, Any]:
         return self._request("GET", f"/api/memory/swarm/{run_id}")
@@ -324,7 +316,7 @@ class AsyncMemoryWorks:
             transport=transport,
         )
 
-    async def __aenter__(self: AsyncClientT) -> AsyncClientT:
+    async def __aenter__(self) -> Self:
         return self
 
     async def __aexit__(

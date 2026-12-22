@@ -13,6 +13,7 @@ from typing import Any
 import httpx
 
 from . import github_check, hooks
+from ._briefing import history_sections
 from .client import MemoryWorks, env_setting
 from .exceptions import MemoryWorksError
 from .models import AskResponse, BriefingOutcomeReceipt, BriefingResponse
@@ -154,24 +155,16 @@ def build_parser() -> argparse.ArgumentParser:
     )
     brief.add_argument("task", help="What you are about to do (max 2,000 characters).")
     brief.add_argument("--service", default="", help="Service the change touches.")
-    brief.add_argument(
-        "--project-id", default="", help="Limit the briefing to one project."
-    )
-    brief.add_argument(
-        "--surface", default="cli", help="Where the change is happening."
-    )
+    brief.add_argument("--project-id", default="", help="Limit the briefing to one project.")
+    brief.add_argument("--surface", default="cli", help="Where the change is happening.")
     _json_flag(brief)
 
     outcome = subparsers.add_parser(
         "outcome",
         help="Record what happened after a briefing (appends to the outcome ledger).",
     )
-    outcome.add_argument(
-        "briefing_id", help="briefing_id returned by `orgmemory brief`."
-    )
-    outcome.add_argument(
-        "action", help="What was done, e.g. edit_applied or pr_opened."
-    )
+    outcome.add_argument("briefing_id", help="briefing_id returned by `orgmemory brief`.")
+    outcome.add_argument("action", help="What was done, e.g. edit_applied or pr_opened.")
     outcome.add_argument(
         "--outcome",
         required=True,
@@ -249,9 +242,9 @@ def _detail(value: str) -> dict[str, Any]:
     if not value:
         return {}
     parsed = json.loads(value)
-    if not isinstance(parsed, dict):
-        raise ValueError("--detail must be a JSON object")
-    return parsed
+    if isinstance(parsed, dict):
+        return parsed
+    raise ValueError("--detail must be a JSON object")
 
 
 def _request(client: MemoryWorks, args: argparse.Namespace) -> Any:
@@ -349,9 +342,11 @@ def _print_briefing(value: BriefingResponse) -> None:
     if cited:
         print("\nCited memory:")
         for label, item in cited:
-            print(
-                f"  - [{item.memory_id}] {label}: {item.subject} — {item.why_it_matters}"
-            )
+            print(f"  - [{item.memory_id}] {label}: {item.subject} — {item.why_it_matters}")
+    for heading, entries in history_sections(value):
+        print(f"\n{heading}")
+        for entry in entries:
+            print(f"  - {entry}")
     if value.open_questions:
         print("\nOpen questions:")
         for question in value.open_questions:
@@ -406,11 +401,9 @@ def _print_human(value: Any) -> None:
                 print(item)
         return
     if isinstance(payload, dict):
-        for key, value in payload.items():
+        for key, item in payload.items():
             rendered = (
-                json.dumps(value, ensure_ascii=False)
-                if isinstance(value, dict | list)
-                else str(value)
+                json.dumps(item, ensure_ascii=False) if isinstance(item, dict | list) else str(item)
             )
             print(f"{key}: {rendered}")
         return
@@ -426,9 +419,7 @@ def _hook(args: argparse.Namespace) -> int:
     if not isinstance(event, dict):
         event = {}
     if args.editor == "claude-code":
-        response = hooks.claude_code(
-            event, service=args.service, project_id=args.project_id
-        )
+        response = hooks.claude_code(event, service=args.service, project_id=args.project_id)
     else:
         response = hooks.cursor(event, service=args.service, project_id=args.project_id)
     if response is not None:
@@ -447,9 +438,7 @@ def _github_check(args: argparse.Namespace) -> int:
     github = (
         None
         if args.dry_run
-        else github_check.GitHubAPI(
-            os.getenv("GITHUB_TOKEN", ""), api_url=args.github_api_url
-        )
+        else github_check.GitHubAPI(os.getenv("GITHUB_TOKEN", ""), api_url=args.github_api_url)
     )
     try:
         with MemoryWorks(base_url=args.api_url, api_key=args.api_key) as client:

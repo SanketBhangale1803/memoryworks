@@ -161,18 +161,49 @@ class BriefingCitation:
             subject=str(value.get("subject") or ""),
             content=str(value.get("content") or ""),
             why_it_matters=str(value.get("why_it_matters") or ""),
-            service=(
-                str(value["service"]) if value.get("service") is not None else None
-            ),
+            service=(str(value["service"]) if value.get("service") is not None else None),
             project_id=str(value.get("project_id") or ""),
             project_name=(
-                str(value["project_name"])
-                if value.get("project_name") is not None
-                else None
+                str(value["project_name"]) if value.get("project_name") is not None else None
             ),
             confidence=float(value.get("confidence") or 0.0),
             sources=int(value.get("sources") or 0),
             updated_at=str(value.get("updated_at") or ""),
+            raw=dict(value),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class BriefingAttempt:
+    """A report about related work, separate from cited memory."""
+
+    attempt_id: str = ""
+    briefing_id: str = ""
+    task: str = ""
+    action: str = ""
+    outcome: str = ""
+    reason: str = ""
+    target: str = ""
+    signal: str = ""
+    verified_outcome: str = ""
+    observed_at: str = ""
+    similarity: float = 0.0
+    raw: dict[str, Any] = field(default_factory=dict, repr=False)
+
+    @classmethod
+    def from_dict(cls, value: dict[str, Any]) -> BriefingAttempt:
+        return cls(
+            attempt_id=str(value.get("attempt_id") or ""),
+            briefing_id=str(value.get("briefing_id") or ""),
+            task=str(value.get("task") or ""),
+            action=str(value.get("action") or ""),
+            outcome=str(value.get("outcome") or ""),
+            reason=str(value.get("reason") or ""),
+            target=str(value.get("target") or ""),
+            signal=str(value.get("signal") or ""),
+            verified_outcome=str(value.get("verified_outcome") or ""),
+            observed_at=str(value.get("observed_at") or ""),
+            similarity=float(value.get("similarity") or 0),
             raw=dict(value),
         )
 
@@ -188,6 +219,8 @@ class BriefingPrecedent:
     successes: int = 0
     confidence: float = 0.0
     raw: dict[str, Any] = field(default_factory=dict, repr=False)
+    approach: str = ""
+    files: tuple[str, ...] = ()
 
     @classmethod
     def from_dict(cls, value: dict[str, Any]) -> BriefingPrecedent:
@@ -196,6 +229,8 @@ class BriefingPrecedent:
             name=str(value.get("name") or ""),
             trigger=str(value.get("trigger") or ""),
             steps=tuple(str(item) for item in value.get("steps") or ()),
+            approach=str(value.get("approach") or ""),
+            files=tuple(str(item) for item in value.get("files") or ()),
             successes=int(value.get("successes") or 0),
             confidence=float(value.get("confidence") or 0.0),
             raw=dict(value),
@@ -226,6 +261,7 @@ class BriefingResponse:
     failure_state: str = ""
     instrumentation_status: str = ""
     raw: dict[str, Any] = field(default_factory=dict, repr=False)
+    prior_attempts: tuple[BriefingAttempt, ...] = ()
 
     @classmethod
     def from_dict(cls, value: dict[str, Any]) -> BriefingResponse:
@@ -241,14 +277,8 @@ class BriefingResponse:
             verdict=value.get("verdict") or "no_memory",
             headline=str(value.get("headline") or ""),
             briefing_id=str(value.get("briefing_id") or ""),
-            service=(
-                str(value["service"]) if value.get("service") is not None else None
-            ),
-            project_id=(
-                str(value["project_id"])
-                if value.get("project_id") is not None
-                else None
-            ),
+            service=(str(value["service"]) if value.get("service") is not None else None),
+            project_id=(str(value["project_id"]) if value.get("project_id") is not None else None),
             consequential_action=(
                 str(value["consequential_action"])
                 if value.get("consequential_action") is not None
@@ -259,6 +289,11 @@ class BriefingResponse:
             prior_incidents=citations("prior_incidents"),
             blast_radius=citations("blast_radius"),
             procedures=citations("procedures"),
+            prior_attempts=tuple(
+                BriefingAttempt.from_dict(item)
+                for item in value.get("prior_attempts") or ()
+                if isinstance(item, dict)
+            ),
             precedents=tuple(
                 BriefingPrecedent.from_dict(item)
                 for item in value.get("precedents") or ()

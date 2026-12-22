@@ -144,6 +144,7 @@ def test_preflight_and_outcome_are_typed_and_preserve_structured_fields() -> Non
             detail={"verification_scope": "fixture"},
         )
 
+    assert briefing.prior_attempts == ()
     assert briefing.verdict == "requires_approval"
     assert briefing.must_read[0].memory_id == "mem_incident"
     assert briefing.requires_approval == ("Raising a limit is consequential",)
@@ -153,9 +154,7 @@ def test_preflight_and_outcome_are_typed_and_preserve_structured_fields() -> Non
     assert receipt.action_type == "plan_changed"
     assert receipt.outcome == "succeeded"
     assert json.loads(requests[0].content)["surface"] == "github_check"
-    assert json.loads(requests[1].content)["detail"] == {
-        "verification_scope": "fixture"
-    }
+    assert json.loads(requests[1].content)["detail"] == {"verification_scope": "fixture"}
 
 
 def test_async_client() -> None:
@@ -178,7 +177,14 @@ def test_async_preflight_client() -> None:
     async def run() -> None:
         async def handler(request: httpx.Request) -> httpx.Response:
             if request.url.path == "/api/briefings":
-                return httpx.Response(200, json=BRIEFING_PAYLOAD)
+                return httpx.Response(
+                    200,
+                    json={
+                        **BRIEFING_PAYLOAD,
+                        "prior_attempts": [{"action": "Rollback", "outcome": "partial"}],
+                        "precedents": [{"approach": "Drain first", "files": ["payments.py"]}],
+                    },
+                )
             return httpx.Response(
                 200,
                 json={
@@ -205,6 +211,9 @@ def test_async_preflight_client() -> None:
             )
 
         assert briefing.briefing_id == "ctx_preflight"
+        assert briefing.prior_attempts[0].action == "Rollback"
+        assert briefing.prior_attempts[0].verified_outcome == ""
+        assert briefing.precedents[0].files == ("payments.py",)
         assert receipt.outcome == "partial"
         assert receipt.reward == 0.5
 

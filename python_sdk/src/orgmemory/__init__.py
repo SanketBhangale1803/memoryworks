@@ -4,6 +4,7 @@ from .client import AsyncMemoryWorks, MemoryWorks
 from .exceptions import MemoryWorksAPIError, MemoryWorksError
 from .models import (
     AskResponse,
+    BriefingAttempt,
     BriefingCitation,
     BriefingOutcomeReceipt,
     BriefingPrecedent,
@@ -24,6 +25,8 @@ OrgMemoryAPIError = MemoryWorksAPIError
 __all__ = [
     "AskResponse",
     "AsyncMemoryWorks",
+    "AsyncOrgMemory",
+    "BriefingAttempt",
     "BriefingCitation",
     "BriefingOutcomeReceipt",
     "BriefingPrecedent",
@@ -37,7 +40,6 @@ __all__ = [
     "OrgMemory",
     "OrgMemoryAPIError",
     "OrgMemoryError",
-    "AsyncOrgMemory",
     "OutcomeLabel",
 ]
 
