@@ -520,6 +520,28 @@ def _compact_worker_activity(result: dict[str, Any]) -> dict[str, Any]:
     return compact
 
 
+def _work_receipt(result: dict[str, Any]) -> dict[str, Any]:
+    """Confirm a step report without returning the 90-120 KB work packet.
+
+    Anything that is not a work packet passes through.
+    """
+    if not isinstance(result, dict) or not result.get("id") or "steps" not in result:
+        return result
+    objective = " ".join(str(result.get("objective") or "").split())
+    return {
+        "id": result["id"],
+        "objective": objective if len(objective) <= 200 else objective[:199].rstrip() + "…",
+        "status": result.get("status", ""),
+        "worker": result.get("worker") or "",
+        "updated_at": result.get("updated_at", ""),
+        "steps": [
+            {key: step.get(key, "") for key in ("id", "step_type", "title", "status")}
+            for step in result.get("steps") or []
+            if isinstance(step, dict)
+        ],
+    }
+
+
 COMPACT_CREATED_WORK_BYTES = 16 * 1024
 # Objective and brief shrink before a step title is ever dropped.
 _CREATED_WORK_TEXT_STEPS = (4_000, 2_000, 1_000, 500, 200, 0)
@@ -760,13 +782,22 @@ def orgmemory_resolve_work_step(
 
 @mcp.tool(annotations=APPEND_ONLY, meta={"orgmemory/toolKind": "write"})
 def orgmemory_complete_work_step(work_id: str, step_id: str, output: dict[str, Any]) -> dict:
-    """Report execution or verification evidence. Set output.outcome to 'failed' to report failure."""
-    return call(
+    """Report execution or verification evidence. Set output.outcome to 'failed' to report failure.
+
+    To close ``blocked_context`` work that was finished anyway, complete its
+    blocked context step with ``outcome`` ('succeeded' or 'failed') and
+    ``evidence`` (text, such as a merged PR URL). Both are required there.
+
+    Returns the work's new status and its steps. Use ``orgmemory_get_work``
+    for the context and step outputs.
+    """
+    result = call(
         "POST",
         f"/api/work/{work_id}/steps/{step_id}/complete",
         {"output": output},
         required_scope="write",
     )
+    return _work_receipt(result)
 
 
 @mcp.tool(annotations=WRITE_REQUEST, meta={"orgmemory/toolKind": "write"})

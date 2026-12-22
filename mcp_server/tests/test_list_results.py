@@ -144,3 +144,41 @@ def test_memory_search_is_bounded_and_compact(monkeypatch):
     result = json.loads(content[0].text)
     assert result["count"] == 10 and result["total"] == 60
     assert result["items"][0] == {"id": "mem_0", "type": "incident", "content": "Incident 0"}
+
+
+def test_completing_a_step_returns_a_receipt_not_the_packet(monkeypatch):
+    packet = {
+        **WORK[0],
+        "objective": "[GPT] " + "long brief " * 200,
+        "worker": "GPT",
+        "status": "in_review",
+        "steps": [
+            {
+                "id": "s3",
+                "step_type": "worker_execution",
+                "title": "Execute assigned work",
+                "status": "completed",
+                "output": {"artifact": "x" * 50_000},
+            }
+        ],
+        "agent_packet": {"context": "x" * 50_000},
+    }
+    content = _call(
+        monkeypatch,
+        "orgmemory_complete_work_step",
+        {"work_id": "work_0", "step_id": "s3", "output": {"evidence": "PR 7"}},
+        packet,
+        scope="write",
+    )
+    body = json.loads(content[0].text)
+
+    assert len(content[0].text) < 1_000
+    assert (body["id"], body["status"], body["worker"]) == ("work_0", "in_review", "GPT")
+    assert body["steps"] == [
+        {
+            "id": "s3",
+            "step_type": "worker_execution",
+            "title": "Execute assigned work",
+            "status": "completed",
+        }
+    ]

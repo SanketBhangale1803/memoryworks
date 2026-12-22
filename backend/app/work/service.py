@@ -118,9 +118,7 @@ class MemoryWorkService:
         objective = " ".join(objective.split())
         worker = worker.strip()
         if not worker:
-            # "[GPT] Fix ..." names the worker the way the team assigns work.
-            tagged = re.match(r"\[([A-Za-z][\w .-]{0,30})\]", objective)
-            worker = tagged.group(1).strip() if tagged else ""
+            worker = self._tagged_worker(objective)
         work_id = new_id("work")
         connector = self._connector(objective)
         external_action = self._requires_external_action(objective, connector)
@@ -605,7 +603,7 @@ class MemoryWorkService:
         completed_by: str,
     ) -> dict[str, Any]:
         step = row(
-            """SELECT s.*, w.worker FROM memory_work_steps s
+            """SELECT s.*, w.worker, w.objective, w.target_connector FROM memory_work_steps s
             JOIN memory_work w ON w.id=s.work_id WHERE s.id=? AND s.work_id=?""",
             (step_id, work_id),
         )
@@ -615,6 +613,8 @@ class MemoryWorkService:
             raise ValueError("Consequential work must be approved before completion")
         if step["status"] in {"denied", "completed"}:
             raise ValueError(f"Work step is already {step['status']}")
+        if step["step_type"] == "context" and step["status"] == "blocked":
+            return self._close_blocked_work(step, output, completed_by)
         if step["worker"]:
             return self._complete_assigned_step(step, output, completed_by)
         now = utcnow()
@@ -645,6 +645,64 @@ class MemoryWorkService:
             f"{step['title']} completed and reported evidence.",
             {"step_id": step_id, "completed_by": completed_by, "output": output},
         )
+        return self.get(work_id, detail="full") or {}
+
+    def _close_blocked_work(
+        self, step: dict[str, Any], output: dict[str, Any], completed_by: str
+    ) -> dict[str, Any]:
+        """Record how work ended when it was done despite too little context.
+
+        The context step stays blocked, because that is what happened. The
+        result is kept as a verification step of its own.
+        """
+        outcome = output.get("outcome")
+        evidence = output.get("evidence")
+        if outcome not in {"succeeded", "failed"}:
+            raise ValueError("Closing blocked work needs an outcome of 'succeeded' or 'failed'")
+        if not isinstance(evidence, str) or not evidence.strip():
+            raise ValueError("Closing blocked work needs evidence, such as a merged PR URL")
+        # Older rows carry the worker only as a "[Tag]" in the objective.
+        assigned = step["worker"] or self._tagged_worker(step["objective"])
+        if (
+            outcome == "succeeded"
+            and not assigned
+            and self._requires_external_action(step["objective"], step["target_connector"])
+        ):
+            raise ValueError("Consequential work must be approved before completion")
+
+        work_id = step["work_id"]
+        status = "completed" if outcome == "succeeded" else "failed"
+        with connect() as conn:
+            changed = conn.execute(
+                "UPDATE memory_work SET status=?,updated_at=? "
+                "WHERE id=? AND status='blocked_context'",
+                (status, utcnow(), work_id),
+            )
+            if changed.rowcount != 1:
+                raise ValueError("This work is no longer blocked")
+            self._step(
+                work_id,
+                step["position"] + 1,
+                "verification",
+                "Close blocked work with evidence",
+                "The work was finished outside the packet and closed with the reported evidence.",
+                status,
+                output=output,
+                resolved_by=completed_by,
+                conn=conn,
+            )
+            self._event(
+                work_id,
+                f"work.{status}",
+                f"Blocked work was closed as {status} with reported evidence.",
+                {
+                    "completed_by": completed_by,
+                    "output": output,
+                    "previous_status": "blocked_context",
+                    "status": status,
+                },
+                conn=conn,
+            )
         return self.get(work_id, detail="full") or {}
 
     def _complete_assigned_step(
@@ -906,10 +964,12 @@ class MemoryWorkService:
         connector: str = "",
         input: dict[str, Any] | None = None,
         output: dict[str, Any] | None = None,
+        resolved_by: str = "",
+        conn: Connection | None = None,
     ) -> None:
         now = utcnow()
-        with connect() as conn:
-            conn.execute(
+        with connect() if conn is None else nullcontext(conn) as step_conn:
+            step_conn.execute(
                 """INSERT INTO memory_work_steps VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (
                     new_id("wstep"),
@@ -924,7 +984,7 @@ class MemoryWorkService:
                     connector,
                     json.dumps(input or {}),
                     json.dumps(output or {}),
-                    "",
+                    resolved_by,
                     now,
                     now,
                 ),
@@ -951,6 +1011,12 @@ class MemoryWorkService:
                     utcnow(),
                 ),
             )
+
+    @staticmethod
+    def _tagged_worker(objective: str) -> str:
+        """ "[GPT] Fix ..." names the worker the way the team assigns work."""
+        tagged = re.match(r"\[([A-Za-z][\w .-]{0,30})\]", objective)
+        return tagged.group(1).strip() if tagged else ""
 
     @staticmethod
     def _connector(objective: str) -> str:

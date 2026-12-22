@@ -17,8 +17,16 @@ the calls below, never through prompts pasted into another agent's chat.
 
 1. **Find your task.** Call `orgmemory_list_work(project_id=prj_f11ab0522b5345daafb6, limit=10)`.
    It returns `{"items": [...], "count": n}`. Your task is the item whose
-   `objective` starts with your tag: `[GPT]`, `[DeepSeek]` or `[Claude]`. Its `brief`
-   field is your brief. Do not call `orgmemory_get_work`: its packet is over 100 KB.
+   `objective` starts with your tag (`[GPT]`, `[DeepSeek]` or `[Claude]`) and whose
+   `status` is `assigned`. Its `brief` field is your brief.
+   - Skip every other status, even when the tag is yours: that work is finished, in
+     review, or waiting for Claude.
+   - A task stays `assigned` until Claude reviews it. If your activity (step 4) already
+     shows your `succeeded` outcome for it, don't redo it; act only on a review.
+   - If nothing is left, stop. Don't invent work.
+   - Do not call `orgmemory_get_work`: its packet is over 100 KB.
+   - Claude: after creating a task, check that its status is `assigned`. A
+     `blocked_context` task will not be picked up, so reword and create it again.
 2. **Get a briefing before you change code.** Call
    `get_orgmemory_briefing(task=<your objective>, project_id=prj_f11ab0522b5345daafb6)`
    and keep its `briefing_id`. The briefing is advice, not permission.

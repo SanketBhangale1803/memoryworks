@@ -181,6 +181,75 @@ def test_worker_assignment_is_blocked_when_context_is_insufficient(graph):
     ]
 
 
+def _blocked_work(graph, objective, worker=""):
+    ingestion, work = _services(graph)
+    blocked = work.create(ingestion.create_project("Empty project"), objective, worker=worker)
+    assert blocked["status"] == "blocked_context"
+    return work, blocked["id"], blocked["steps"][0]["id"]
+
+
+@pytest.mark.parametrize(("outcome", "status"), [("succeeded", "completed"), ("failed", "failed")])
+def test_blocked_work_is_closed_with_evidence(graph, outcome, status):
+    work, work_id, step_id = _blocked_work(graph, "Prepare the Orion M42 brief.", "GPT")
+    output = {"outcome": outcome, "evidence": "https://github.test/acme/orion/pull/7"}
+
+    closed = work.complete_step(work_id, step_id, output, "Claude")
+
+    assert closed["status"] == status
+    # The record still says the context was insufficient.
+    assert [(step["step_type"], step["status"]) for step in closed["steps"]] == [
+        ("context", "blocked"),
+        ("verification", status),
+    ]
+    assert closed["steps"][1]["output"] == output
+    assert closed["steps"][1]["resolved_by"] == "Claude"
+    assert closed["events"][-1]["event_type"] == f"work.{status}"
+    assert closed["events"][-1]["payload"]["previous_status"] == "blocked_context"
+
+    with pytest.raises(ValueError, match="no longer blocked"):
+        work.complete_step(work_id, step_id, output, "Claude")
+    assert len(work.get(work_id, detail="full")["steps"]) == 2
+
+
+@pytest.mark.parametrize(
+    "output",
+    [
+        {},
+        {"outcome": "succeeded"},
+        {"outcome": "succeeded", "evidence": "  "},
+        {"outcome": "succeeded", "evidence": ["PR 7"]},
+        {"outcome": "partial", "evidence": "PR 7"},
+        {"evidence": "PR 7"},
+    ],
+)
+@pytest.mark.parametrize("worker", ["", "GPT"])
+def test_blocked_work_stays_blocked_without_outcome_and_evidence(graph, output, worker):
+    work, work_id, step_id = _blocked_work(graph, "Prepare the Orion M42 brief.", worker)
+    with pytest.raises(ValueError, match="Closing blocked work needs"):
+        work.complete_step(work_id, step_id, output, "Claude")
+    unchanged = work.get(work_id, detail="full")
+    assert unchanged["status"] == "blocked_context"
+    assert len(unchanged["steps"]) == 1
+
+
+def test_closing_blocked_work_does_not_bypass_approval(graph):
+    objective = "Merge the GitHub pull request for Orion M42"
+    output = {"outcome": "succeeded", "evidence": "PR 7"}
+    work, work_id, step_id = _blocked_work(graph, objective)
+    with pytest.raises(ValueError, match="approved"):
+        work.complete_step(work_id, step_id, output, "Claude")
+    assert work.get(work_id)["status"] == "blocked_context"
+    # Reporting that it failed claims no unapproved action.
+    failed = work.complete_step(work_id, step_id, {**output, "outcome": "failed"}, "Claude")
+    assert failed["status"] == "failed"
+
+    # A row from before the worker column is assigned by its tag.
+    work, work_id, step_id = _blocked_work(graph, f"[GPT] {objective}")
+    with connect() as conn:
+        conn.execute("UPDATE memory_work SET worker='' WHERE id=?", (work_id,))
+    assert work.complete_step(work_id, step_id, output, "Claude")["status"] == "completed"
+
+
 def test_existing_work_rows_default_to_no_worker_after_migration():
     with sqlite3.connect(":memory:") as conn:
         conn.executescript(SCHEMA)
