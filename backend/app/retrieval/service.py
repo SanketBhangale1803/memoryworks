@@ -45,6 +45,7 @@ from .conversation import (
     general_knowledge_answer,
     is_company_question,
 )
+from .coverage import context_coverage, coverage_note
 from .deliberation import deliberate
 from .handoff import build_handoff
 from .hypotheses import extract_hypotheses
@@ -651,6 +652,12 @@ class RetrievalService:
             result["answer"] = clarification_answer(ambiguity)["answer"]
             result["answer_scope"] = "clarification"
             result["answer_kind"] = "clarification"
+        compiled_context = route.plan.get("_compiled_context")
+        if compiled_context and answer_scope == "company_memory":
+            result["context_coverage"] = context_coverage(compiled_context)
+            note = coverage_note(query, compiled_context)
+            if note and grounded["sufficient"] and not ambiguity:
+                result["answer"] = f"{result['answer']}\n\n{note}"
         if not grounded["sufficient"]:
             selected_memories = []
         elif not selected_memories and not memory_grounding:

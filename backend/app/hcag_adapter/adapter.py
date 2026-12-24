@@ -499,6 +499,8 @@ class HCAGAdapter:
                     "selected_evidence_ids": compiled_context.get("selected_evidence_ids", []),
                     "source_ids": compiled_context.get("source_ids", []),
                     "omitted_candidate_count": compiled_context.get("omitted_candidate_count", 0),
+                    "omitted_relevant_count": compiled_context.get("omitted_relevant_count", 0),
+                    "truncated_count": compiled_context.get("truncated_count", 0),
                 },
             }
         confidence = (

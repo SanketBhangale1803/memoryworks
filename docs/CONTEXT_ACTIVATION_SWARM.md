@@ -35,6 +35,19 @@ The specialists currently use deterministic, inspectable tools. Their typed
 orchestration, so model-backed specialists can be added without changing the
 critic, compiler, authorization boundary, or answer API.
 
+## When the evidence does not fit
+
+The compiler never exceeds its token budget, so a broad question can match more
+passages than the model is shown. That is disclosed, not hidden
+(`app/retrieval/coverage.py`):
+
+- the compiled context reports `omitted_relevant_count` and `truncated_count`;
+- the synthesis prompt says the evidence is partial, so the model does not
+  present a list as complete or treat a missing item as proof of absence;
+- `context_coverage` on the ask result carries the same counts;
+- a question that asked for everything ("list all...", "how many...") ends with
+  a note that the answer may be incomplete.
+
 ## Security invariant
 
 Every specialist output is filtered against source/team scope before it enters

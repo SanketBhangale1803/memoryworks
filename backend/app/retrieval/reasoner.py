@@ -9,6 +9,7 @@ from typing import Any
 from app.graph.base import GraphEvidence
 from app.llm import generate_grounded_json, stream_text
 from app.llm.providers import UNTRUSTED_EVIDENCE_RULE
+from app.retrieval.coverage import coverage_prompt
 from app.retrieval.intents import OWNERSHIP_QUESTION_RE, ownership_scope
 from app.retrieval.universal import universal_evidence_answer
 
@@ -2152,7 +2153,8 @@ def llm_answer(
             "approval_required (array of strings), and used_sources (an array of source numbers). "
             "Use empty arrays when there are no actions. If evidence is inadequate, use exactly "
             "'I do not have enough company memory to answer this confidently.'\n"
-            f"{approach}Question: {query}\nEvidence:\n{source_text}"
+            f"{approach}{coverage_prompt(compiled_context)}"
+            f"Question: {query}\nEvidence:\n{source_text}"
         )
         generated = generate_grounded_json(prompt, model_provider)
         if not generated:
@@ -2261,6 +2263,7 @@ def stream_llm_answer(
         "Only when the evidence cannot address the question at all, begin with exactly "
         "'I do not have enough company memory to answer this confidently.' and then say "
         "in one sentence what the evidence does and does not show.\n"
+        f"{coverage_prompt(compiled_context)}"
         f"Question: {query}\nEvidence:\n{source_text}"
     )
     try:
