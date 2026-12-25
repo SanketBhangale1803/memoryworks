@@ -30,6 +30,7 @@ from app.hcag_adapter.models import RouteResult
 from app.intelligence.trust import detect_contradictions
 from app.memory.company import CompanyMemoryService
 
+from .excerpts import distinctive_terms, excerpt, matches_question
 from .models import AgentReport, CompiledActivation
 
 logger = logging.getLogger(__name__)
@@ -37,6 +38,13 @@ logger = logging.getLogger(__name__)
 TOKEN_RE = re.compile(r"[A-Za-z][A-Za-z0-9_.@/-]{2,}")
 
 DEFAULT_JOB_TIMEOUT_SECONDS = 15.0
+
+# One passage may take at most this much of the evidence budget while others are
+# waiting. At the default budget that is 1,200 tokens, over twice an ordinary
+# chunk, so only outsized passages are shortened and at least four sources fit.
+MAX_PASSAGE_SHARE = 0.25
+MIN_EXCERPT_TOKENS = 40
+
 STOP_WORDS = {
     "about",
     "after",
@@ -223,6 +231,7 @@ class ContextActivationSwarm:
         accepted, critic = self._critic(reports)
         evidence, compiled = self._compile_context(
             accepted,
+            query=query,
             run_id=run_id,
             token_budget=token_budget,
             max_items=max_items,
@@ -244,6 +253,8 @@ class ContextActivationSwarm:
                 "compiled_token_count": compiled["token_count"],
                 "reserved_response_tokens": compiled["reserved_response_tokens"],
                 "omitted_candidate_count": compiled["omitted_candidate_count"],
+                "omitted_relevant_count": compiled["omitted_relevant_count"],
+                "truncated_count": compiled["truncated_count"],
             },
             "failed_agents": failed_agents,
         }
@@ -540,72 +551,85 @@ class ContextActivationSwarm:
     def _compile_context(
         candidates: list[GraphEvidence],
         *,
+        query: str,
         run_id: str,
         token_budget: int,
         max_items: int,
     ) -> tuple[list[GraphEvidence], dict[str, Any]]:
+        estimate = ContextActivationSwarm._estimate_tokens
         budget = max(1, int(token_budget))
         reserve = min(1000, max(1, budget // 5))
         evidence_budget = max(1, budget - reserve)
-        selected: list[GraphEvidence] = []
-        consumed = 0
-        remaining = list(candidates)
+        share = max(1, int(evidence_budget * MAX_PASSAGE_SHARE))
+        terms = distinctive_terms(query)
 
         # Seed source diversity before greedily filling by score.
-        ordered: list[GraphEvidence] = []
         seen_sources: set[tuple[str, str]] = set()
-        for item in remaining:
+        first_of_source: list[GraphEvidence] = []
+        others: list[GraphEvidence] = []
+        for item in candidates:
             key = (item.source_type, item.source_title)
-            if key not in seen_sources:
-                ordered.append(item)
-                seen_sources.add(key)
-        ordered.extend(item for item in remaining if item not in ordered)
+            (others if key in seen_sources else first_of_source).append(item)
+            seen_sources.add(key)
 
-        for candidate in ordered:
-            if len(selected) >= max_items or consumed >= evidence_budget:
-                break
-            header = f"[S{len(selected) + 1}] {candidate.source_title} ({candidate.source_type})\n"
-            separator_tokens = ContextActivationSwarm._estimate_tokens("\n\n") if selected else 0
-            overhead = ContextActivationSwarm._estimate_tokens(header) + separator_tokens
-            available = evidence_budget - consumed - overhead
-            if available <= 0:
-                break
-            original_tokens = ContextActivationSwarm._estimate_tokens(candidate.text)
+        # First pass: every passage gets its text, up to the share.
+        picked: list[GraphEvidence] = []
+        omitted: list[GraphEvidence] = []
+        overheads: list[int] = []
+        granted: list[int] = []
+        remaining = evidence_budget
+        for candidate in [*first_of_source, *others]:
+            header = f"[S{len(picked) + 1}] {candidate.source_title} ({candidate.source_type})\n"
+            overhead = estimate(header) + (estimate("\n\n") if picked else 0)
+            available = remaining - overhead
+            wanted = min(estimate(candidate.text), share)
+            # A scrap at the end of the budget says nothing; leave it out and count it.
+            too_small = available < min(wanted, MIN_EXCERPT_TOKENS) if picked else available <= 0
+            if len(picked) >= max_items or too_small:
+                omitted.append(candidate)
+                continue
+            picked.append(candidate)
+            overheads.append(overhead)
+            granted.append(min(wanted, available))
+            remaining -= overhead + granted[-1]
+
+        # Second pass: what nobody else needed goes back to the shortened ones, best first.
+        for index in sorted(range(len(picked)), key=lambda i: picked[i].score, reverse=True):
+            extra = min(estimate(picked[index].text) - granted[index], remaining)
+            granted[index] += extra
+            remaining -= extra
+
+        selected: list[GraphEvidence] = []
+        truncated_count = 0
+        for candidate, overhead, tokens in zip(picked, overheads, granted, strict=True):
             item = candidate
-            content_tokens = min(original_tokens, available)
-            if content_tokens < original_tokens:
-                character_limit = max(1, content_tokens * 4)
-                metadata = dict(candidate.metadata)
-                metadata.update(
-                    {
-                        "context_truncated": True,
-                        "original_token_count": original_tokens,
-                    }
-                )
+            original_tokens = estimate(candidate.text)
+            if tokens < original_tokens:
+                truncated_count += 1
                 item = replace(
                     candidate,
-                    text=candidate.text[:character_limit].rstrip(),
-                    metadata=metadata,
+                    text=excerpt(candidate.text, tokens * 4, terms),
+                    metadata={
+                        **candidate.metadata,
+                        "context_truncated": True,
+                        "original_token_count": original_tokens,
+                    },
                 )
-                content_tokens = ContextActivationSwarm._estimate_tokens(item.text)
-            if not item.text:
-                continue
-            token_count = overhead + content_tokens
             item.metadata.update(
                 {
                     "swarm_run_id": run_id,
                     "context_position": len(selected) + 1,
-                    "context_token_count": token_count,
+                    "context_token_count": overhead + estimate(item.text),
                 }
             )
             selected.append(item)
-            consumed += token_count
+        weakest = min((item.score for item in selected), default=float("-inf"))
 
         content = "\n\n".join(
             f"[S{index}] {item.source_title} ({item.source_type})\n{item.text}"
             for index, item in enumerate(selected, start=1)
         )
-        actual_token_count = ContextActivationSwarm._estimate_tokens(content)
+        actual_token_count = estimate(content)
         source_ids = list(
             dict.fromkeys(
                 str(item.metadata.get("source_id") or "")
@@ -623,7 +647,12 @@ class ContextActivationSwarm:
             "token_count": actual_token_count,
             "selected_evidence_ids": [item.chunk_id for item in selected],
             "source_ids": source_ids,
-            "omitted_candidate_count": max(0, len(candidates) - len(selected)),
+            "omitted_candidate_count": len(omitted),
+            # Left out although it is about the question and ranked with what was kept.
+            "omitted_relevant_count": sum(
+                item.score >= weakest and matches_question(item.text, terms) for item in omitted
+            ),
+            "truncated_count": truncated_count,
         }
         return selected, compiled
 

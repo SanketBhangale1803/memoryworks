@@ -37,6 +37,11 @@ critic, compiler, authorization boundary, or answer API.
 
 ## When the evidence does not fit
 
+While others are waiting, one passage may take at most a quarter of the evidence
+budget (`MAX_PASSAGE_SHARE`); budget nobody needed goes back to the shortened
+passages. A shortened passage keeps the parts that match the question, with "…"
+where text was cut (`app/swarm/excerpts.py`).
+
 The compiler never exceeds its token budget, so a broad question can match more
 passages than the model is shown. That is disclosed, not hidden
 (`app/retrieval/coverage.py`):

@@ -1,4 +1,7 @@
 import json
+from dataclasses import replace
+
+import pytest
 
 from app.audit import AuditService
 from app.auth.app_auth import create_dev_session
@@ -9,6 +12,7 @@ from app.hcag_adapter import HCAGAdapter
 from app.ingestion import IngestionService
 from app.retrieval import RetrievalService
 from app.swarm import ContextActivationSwarm
+from app.swarm.excerpts import excerpt
 
 
 def test_graph_forager_reaches_chunk_through_bounded_relationships(graph):
@@ -177,6 +181,121 @@ def test_context_compiler_never_exceeds_its_evidence_budget(graph):
     assert activation.compiled_context["evidence_token_budget"] == 80
     assert activation.compiled_context["token_count"] <= 80
     assert activation.evidence[0].metadata["context_truncated"] is True
+
+
+QUERY = "What is the refund escalation threshold?"
+FILLER = "The platform team reviewed the weekly deployment notes. "
+ANSWER = "The refund escalation threshold is 400 euros."
+
+
+def _passage(index, text, score):
+    return GraphEvidence(
+        chunk_id=f"chunk_{index}",
+        text=text,
+        source_type="doc",
+        source_title=f"Source {index}",
+        source_url="",
+        metadata={"source_id": f"source:{index}"},
+        score=score,
+    )
+
+
+def _compile(candidates, *, token_budget=1000, max_items=16):
+    return ContextActivationSwarm._compile_context(
+        candidates,
+        query=QUERY,
+        run_id="run_test",
+        token_budget=token_budget,
+        max_items=max_items,
+    )
+
+
+def test_a_long_first_passage_does_not_shut_out_the_others():
+    long_passage = _passage(0, FILLER * 200, 50)
+    short = [_passage(index, f"{ANSWER} Case {index}.", 20 - index) for index in range(1, 6)]
+
+    selected, compiled = _compile([long_passage, *short])
+
+    assert [item.chunk_id for item in selected] == [f"chunk_{index}" for index in range(6)]
+    assert [item.text for item in selected[1:]] == [item.text for item in short]
+    assert compiled["truncated_count"] == 1
+    assert compiled["omitted_candidate_count"] == 0
+    # The budget the short passages left over went back to the long one.
+    assert compiled["token_count"] > 0.9 * compiled["evidence_token_budget"]
+
+
+def test_a_lone_long_passage_gets_the_whole_budget():
+    selected, compiled = _compile([_passage(0, FILLER * 200, 50)])
+
+    assert compiled["token_count"] > 0.9 * compiled["evidence_token_budget"]
+    assert selected[0].metadata["context_truncated"] is True
+    assert selected[0].metadata["original_token_count"] == len(FILLER) * 200 // 4
+
+
+def test_a_shortened_passage_keeps_the_part_that_answers_the_question():
+    selected, _ = _compile([_passage(0, FILLER * 200 + ANSWER, 50)])
+
+    assert ANSWER in selected[0].text
+    assert selected[0].text.startswith("…")
+
+
+def test_a_shortened_passage_without_a_match_keeps_its_opening():
+    text = "Opening line of the notes.\n" + FILLER * 200
+    selected, _ = _compile([_passage(0, text, 50)])
+
+    assert selected[0].text.startswith("Opening line of the notes.")
+    assert selected[0].text.endswith("…")
+
+
+@pytest.mark.parametrize("token_budget", [1, 5, 20, 100, 500, 1000, 6000])
+def test_the_compiled_context_stays_inside_every_budget(token_budget):
+    candidates = [
+        _passage(index, (FILLER * 40 + ANSWER + "\n") * (index % 3 + 1), 30 - index)
+        for index in range(20)
+    ]
+
+    selected, compiled = _compile(candidates, token_budget=token_budget)
+
+    assert compiled["token_count"] <= compiled["evidence_token_budget"]
+    assert len(selected) + compiled["omitted_candidate_count"] == len(candidates)
+    assert all(item.text.strip() for item in selected)
+
+
+def test_only_relevant_well_ranked_passages_count_as_left_out():
+    kept = [_passage(index, f"{ANSWER} Case {index}.", 40 - index) for index in range(2)]
+    # The second passage of a kept source waits for the first of every other one.
+    relevant = replace(_passage(2, f"{ANSWER} Case 2.", 39.5), source_title="Source 0")
+    off_topic = replace(_passage(3, FILLER, 39.5), source_title="Source 0")
+    weak = _passage(4, f"{ANSWER} Case 4.", 1)
+
+    _, compiled = _compile([kept[0], relevant, off_topic, kept[1], weak], max_items=2)
+
+    assert compiled["selected_evidence_ids"] == ["chunk_0", "chunk_1"]
+    assert compiled["omitted_candidate_count"] == 3
+    assert compiled["omitted_relevant_count"] == 1
+    assert compiled["truncated_count"] == 0
+
+
+@pytest.mark.parametrize("limit", [0, 3, 10, 60, 200, 900])
+def test_an_excerpt_is_verbatim_and_never_longer_than_its_limit(limit):
+    text = "\n".join(f"Line {index} covers topic {index}." for index in range(80))
+
+    result = excerpt(text, limit, {"45"})
+
+    assert len(result) <= limit
+    assert all(piece.strip() in text for piece in result.split("…"))
+    if limit >= 60:
+        assert "Line 45 covers topic 45." in result
+
+
+def test_an_excerpt_joins_matches_from_different_places():
+    text = "Refunds need approval.\n" + FILLER * 40 + "\nThe threshold is 400 euros."
+
+    result = excerpt(text, 300, {"refund", "threshold"})
+
+    assert "Refunds need approval." in result
+    assert "The threshold is 400 euros." in result
+    assert "\n…\n" in result
 
 
 def test_specialists_cannot_compile_evidence_outside_team_scope(graph):
